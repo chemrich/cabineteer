@@ -26,7 +26,7 @@ except ImportError:
     cq = None  # allow import for type checking / planning without cadquery installed
 
 from .hardware import DrawerSlideSpec, get_slide, LegSpec, get_leg, get_pull, MountStyle
-from .pulls import HingeSide, door_pull_x_center
+from .pulls import HingeSide, door_leaf_hinge_side, door_pull_x_center
 from .joinery import (
     CarcassJoinery,
     DrawerJoineryStyle,
@@ -2798,15 +2798,18 @@ def build_multi_bay_cabinet(
                 if not leaves:
                     continue
                 for p in leaves:
-                    if len(leaves) == 2:
-                        # Pair: left leaf hinges left (outer), right leaf hinges
-                        # right (outer). Pulls go on the latch (inner) edges
-                        # regardless of cfg.door_hinge_side.
-                        hs: HingeSide = "left" if p.leaf == 0 else "right"
-                        pull_name = f"bay{bay_idx}_doorpull{slot_idx}_{p.leaf}"
-                    else:
-                        hs = cfg.door_hinge_side
-                        pull_name = f"bay{bay_idx}_doorpull{slot_idx}"
+                    # Pair: left leaf hinges left (outer), right leaf hinges
+                    # right (outer), so both pulls land on the meeting
+                    # edges — regardless of cfg.door_hinge_side, which
+                    # describes a single door. The rule lives in
+                    # pulls.door_leaf_hinge_side so the install card places
+                    # a pull on the same edge this render draws it on.
+                    hs: HingeSide = door_leaf_hinge_side(
+                        p.leaf, len(leaves), cfg.door_hinge_side)
+                    pull_name = (
+                        f"bay{bay_idx}_doorpull{slot_idx}_{p.leaf}"
+                        if len(leaves) == 2
+                        else f"bay{bay_idx}_doorpull{slot_idx}")
                     cx = door_pull_x_center(
                         p.width, pull_spec, hs, cfg.door_pull_inset_mm,
                         vertical=True)

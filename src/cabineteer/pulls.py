@@ -338,6 +338,71 @@ def door_pull_x_center(
     return inset_mm + half
 
 
+def door_leaf_pull_x(
+    leaf_width_mm: float,
+    pull: PullSpec,
+    leaf: int,
+    n_leaves: int,
+    *,
+    hinge_side: HingeSide = "left",
+    inset_mm: float = 50.0,
+) -> float:
+    """Where a door leaf's pull centre sits across the leaf.
+
+    THE one answer to "which x for a door", so every drill consumer asks the
+    same question of the same function. A door pull is never centred — it
+    sits ``inset_mm`` in from the LATCH edge (the one opposite the hinge),
+    which is where a hand reaches. Combines the two facts that decide it:
+    :func:`door_leaf_hinge_side` (which edge THIS leaf hinges on) and
+    :func:`door_pull_is_vertical` (how the body is oriented, which sets how
+    far the centre is from that near end).
+    """
+    hs = door_leaf_hinge_side(leaf, n_leaves, hinge_side)
+    return door_pull_x_center(
+        leaf_width_mm, pull, hs, inset_mm,
+        vertical=door_pull_is_vertical(pull))
+
+
+def door_pull_is_vertical(pull: PullSpec) -> bool:
+    """Is this pull's body oriented VERTICALLY on a door leaf?
+
+    A bar pull on a door runs up and down, so its horizontal footprint is
+    the bar's small dimension; a knob has no long axis at all and its
+    footprint is its own diameter either way. That is the whole content of
+    ``door_pull_x_center``'s ``vertical`` flag, and it decides where the
+    inset from the latch edge puts the hole.
+
+    **The two existing callers each hard-code one answer and each is wrong
+    for the other case** — ``cabinet.build_multi_bay_cabinet`` passes
+    ``vertical=True`` unconditionally (right for its bars, ~10 mm off for a
+    32 mm knob) and ``DoorConfig.pull_placements`` passes ``vertical=False``
+    unconditionally (right for a knob, ~150 mm off for a 316 mm bar). Both
+    predate this function and are deliberately NOT changed here: every door
+    pull in the saved corpus is a bar, so correcting ``DoorConfig`` would
+    move real placements on real projects, which is the build owner's call.
+    The DRILL layer — the one whose numbers go into a show face — uses this
+    instead, and therefore agrees with whichever of the two is right for the
+    hardware in hand.
+    """
+    return not pull.is_knob
+
+
+def door_leaf_hinge_side(leaf: int, n_leaves: int,
+                         default: HingeSide = "left") -> HingeSide:
+    """Which edge THIS leaf hinges on, so the pull goes on the other one.
+
+    A pair hinges outward — left leaf on the left, right leaf on the right —
+    so both pulls land on the meeting (latch) edges in the middle,
+    regardless of the cabinet's ``door_hinge_side``, which only describes a
+    single door. Written once here because the rule was previously inline in
+    ``cabinet.build_multi_bay_cabinet`` only, and a second copy is how the
+    render and the paper come to disagree about which side a pull is on.
+    """
+    if n_leaves == 2:
+        return "left" if leaf == 0 else "right"
+    return default
+
+
 def _horizontal_centers(face_width_mm: float, count: int) -> list[float]:
     """Return x-coordinates of pull centres for the given count.
 
@@ -540,6 +605,12 @@ def drill_plan_for_face(
     if count <= 0:
         count = recommend_pull_count(face_width_mm, pull)
     if pull.mount_style is MountStyle.KNOB and count > 1:
+        count = 1
+    if x_override_mm is not None:
+        # pull_positions ignores `count` entirely under an override and
+        # places exactly one. Judging the fit against 2 put a wide door
+        # leaf through the dual-pull non-overlap rule and reported a
+        # single latch-side pull as not fitting.
         count = 1
 
     placements = pull_positions(

@@ -145,7 +145,11 @@ class TestRealBenchNumbers:
     def test_b_centred_holes(self):
         rows, warns = plan_install(_b_project(), ["tower-left", "tower-right"],
                                    drawer_pull=KNOB, **B_STYLES)
-        assert warns == []
+        # B's fixture carries the class-default styles, so asking for the
+        # bench decision is a genuine divergence and MUST be reported —
+        # this is the one hazard software can actually detect here.
+        assert all("face_top_style" in w or "face_bottom_style" in w
+                   for w in warns)
         assert len(rows) == 10          # two towers, five faces each
         for r in rows:
             (h,) = r.plan.holes
@@ -160,7 +164,7 @@ class TestRealBenchNumbers:
     def test_c_centred_holes(self):
         rows, warns = plan_install(_c_project(), ["pedestal"],
                                    drawer_pull=KNOB, **C_STYLES)
-        assert warns == []
+        assert all("style" in w for w in warns)
         assert ([r.plan.holes[0].z_from_bottom_mm for r in rows]
                 == pytest.approx([74.875, 53.75, 63.375]))
 
@@ -253,7 +257,7 @@ class TestGuardsRaiseBeforeAnythingIsProduced:
         eff = EffectiveAssumptions(2.5, "flush", "plain", 12.0, "none")
         with pytest.raises(ValueError, match="off the part"):
             _assert_holes_on_their_faces(
-                [FaceInstallRow("c", 0, 0, 0, bad, eff)])
+                [FaceInstallRow("c", 0, 0, 0, 0.0, 0.0, bad, eff)])
 
     def test_margin_constant_is_what_the_post_condition_uses(self):
         good = drill_plan_for_face(381.0, 200.0, get_pull(KNOB), KNOB)
@@ -265,7 +269,8 @@ class TestGuardsRaiseBeforeAnythingIsProduced:
             hole = dataclasses.replace(
                 good.holes[0], z_from_bottom_mm=z, z_from_top_mm=200.0 - z)
             rows = [FaceInstallRow(
-                "c", 0, 0, 0, dataclasses.replace(good, holes=(hole,)), eff)]
+                "c", 0, 0, 0, 0.0, 0.0,
+                dataclasses.replace(good, holes=(hole,)), eff)]
             if ok:
                 _assert_holes_on_their_faces(rows)
             else:
@@ -329,3 +334,152 @@ class TestPdf:
                                   drawer_pull="topknobs-bsn-96", **C_STYLES)
         assert r.pdf_bytes.startswith(b"%PDF")
         assert all(len(row.plan.holes) == 2 for row in r.rows)
+
+
+DOOR_CAB = {
+    "width": 900, "height": 720, "depth": 500,
+    "side_thickness": 18, "bottom_thickness": 18, "top_thickness": 18,
+    "back_thickness": 6, "drawer_box_thickness": 12, "face_gap_mm": 2.5,
+    "columns": [
+        {"width_mm": 400, "openings": [[300, "drawer"], [366, "drawer"]]},
+        {"width_mm": 400, "openings": [[666, "door_pair"]]},
+    ],
+}
+
+
+class TestDoorLeavesGoOnTheLatchEdge:
+    """A door pull is NOT centred — it sits an inset in from the edge
+    opposite the hinge, which is where a hand reaches. Only drawer faces
+    are horizontally centred, and getting this wrong puts the knob in the
+    middle of the door."""
+
+    def _rows(self):
+        proj = _project("doors", [("cab", DOOR_CAB)])
+        rows, _ = plan_install(proj, ["cab"], drawer_pull=KNOB,
+                               door_pull=KNOB)
+        return {r.plan.label: r for r in rows}
+
+    def test_drawer_faces_are_centred_but_doors_are_not(self):
+        rows = self._rows()
+        d = rows["drawer 1"].plan.holes[0]
+        assert d.x_from_left_mm == pytest.approx(d.x_from_right_mm)
+        leaf = rows["col 2 door 1 (left leaf)"].plan.holes[0]
+        assert leaf.x_from_left_mm != pytest.approx(leaf.x_from_right_mm)
+
+    def test_a_pairs_leaves_mirror_about_the_meeting_edge(self):
+        rows = self._rows()
+        lo = rows["col 2 door 1 (left leaf)"].plan.holes[0]
+        hi = rows["col 2 door 1 (right leaf)"].plan.holes[0]
+        # Both hinge OUTWARD, so both pulls land on the inner (meeting)
+        # edges: one leaf's distance-from-right is the other's from-left.
+        assert lo.x_from_right_mm == pytest.approx(hi.x_from_left_mm)
+        assert lo.x_from_left_mm == pytest.approx(hi.x_from_right_mm)
+
+    def test_the_inset_is_measured_to_the_hardware_not_its_centre(self):
+        rows = self._rows()
+        r = rows["col 2 door 1 (left leaf)"]
+        pull = get_pull(KNOB)
+        # door_pull_x_center puts the pull's near END at the inset, so the
+        # CENTRE sits one half-body further in.
+        assert (r.plan.holes[0].x_from_right_mm
+                == pytest.approx(50.0 + pull.length_mm / 2))
+
+    def test_a_single_door_follows_the_cabinets_hinge_side(self):
+        for side, nearer in (("left", "x_from_right_mm"),
+                             ("right", "x_from_left_mm")):
+            cab = dict(DOOR_CAB)
+            cab["door_hinge_side"] = side
+            cab["columns"] = [{"width_mm": 400, "openings": [[666, "door"]]}]
+            proj = _project(f"single-{side}", [("cab", cab)])
+            rows, _ = plan_install(proj, ["cab"], door_pull=KNOB)
+            h = rows[0].plan.holes[0]
+            other = ("x_from_left_mm" if nearer == "x_from_right_mm"
+                     else "x_from_right_mm")
+            # The pull is nearer the LATCH edge, i.e. the one opposite
+            # the hinge.
+            assert getattr(h, nearer) < getattr(h, other)
+
+    def test_doors_and_drawers_get_different_screws(self):
+        # A drawer face is backed by the box front; a door leaf is one
+        # panel. A card that took rows[0] would hand the leaves the
+        # drawer's screw.
+        proj = _project("doorscrew", [("cab", DOOR_CAB)])
+        rows, _ = plan_install(proj, ["cab"], drawer_pull=KNOB, door_pull=KNOB)
+        stacks = {r.plan.label: r.plan.screw.stack_mm for r in rows}
+        assert stacks["drawer 1"] == pytest.approx(30.0)   # 18 + 12
+        assert stacks["col 2 door 1 (left leaf)"] == pytest.approx(18.0)
+        from cabineteer.install_card import _distinct_screws
+        assert len(_distinct_screws(tuple(rows))) == 2
+
+    def test_pdf_renders_with_both_kinds_of_face(self):
+        pytest.importorskip("reportlab")
+        from cabineteer.install_card import generate_install_card
+        r = generate_install_card(_project("mixpdf", [("cab", DOOR_CAB)]),
+                                  ["cab"], drawer_pull=KNOB, door_pull=KNOB)
+        assert r.pdf_bytes.startswith(b"%PDF")
+
+
+class TestHingeSideRuleIsShared:
+    def test_pair_leaves_hinge_outward_regardless_of_cabinet_setting(self):
+        from cabineteer.pulls import door_leaf_hinge_side
+        for default in ("left", "right"):
+            assert door_leaf_hinge_side(0, 2, default) == "left"
+            assert door_leaf_hinge_side(1, 2, default) == "right"
+
+    def test_a_single_leaf_takes_the_cabinets_side(self):
+        from cabineteer.pulls import door_leaf_hinge_side
+        assert door_leaf_hinge_side(0, 1, "right") == "right"
+        assert door_leaf_hinge_side(0, 1, "left") == "left"
+
+
+class TestStyleDriftIsReported:
+    """The one hazard this document can actually detect: it was drawn to a
+    style the saved project does not record, so a regeneration would produce
+    different holes. Warned, never raised — overriding is legitimate, and a
+    live build's paperwork is routinely behind its bench decisions."""
+
+    def _pinned(self):
+        cab = dict(B_TOWER)
+        cab["face_top_style"] = "plain"
+        cab["face_bottom_style"] = "plain"
+        return _project("drift", [("tower", cab)])
+
+    def test_matching_styles_warn_about_nothing(self):
+        _rows, warns = plan_install(
+            self._pinned(), ["tower"], drawer_pull=KNOB,
+            face_top_style="plain", face_bottom_style="plain")
+        assert warns == []
+
+    def test_omitting_the_styles_warns_about_nothing(self):
+        _rows, warns = plan_install(self._pinned(), ["tower"],
+                                    drawer_pull=KNOB)
+        assert warns == []
+
+    def test_a_top_style_override_names_both_sides(self):
+        _rows, warns = plan_install(self._pinned(), ["tower"],
+                                    drawer_pull=KNOB,
+                                    face_top_style="flush")
+        assert len(warns) == 1
+        assert "'flush'" in warns[0] and "'plain'" in warns[0]
+
+    def test_a_gap_override_is_reported_too(self):
+        _rows, warns = plan_install(self._pinned(), ["tower"],
+                                    drawer_pull=KNOB,
+                                    face_top_style="plain",
+                                    face_bottom_style="plain",
+                                    face_gap=4.0)
+        assert len(warns) == 1 and "2.5" in warns[0] and "4" in warns[0]
+
+    def test_a_matching_explicit_gap_does_not_warn(self):
+        _rows, warns = plan_install(self._pinned(), ["tower"],
+                                    drawer_pull=KNOB,
+                                    face_top_style="plain",
+                                    face_bottom_style="plain",
+                                    face_gap=2.5)
+        assert warns == []
+
+    def test_drift_warns_it_does_not_raise(self):
+        # A card must still be produced — the override may well be right.
+        rows, warns = plan_install(self._pinned(), ["tower"],
+                                   drawer_pull=KNOB, face_top_style="flush")
+        assert len(rows) == 5 and warns

@@ -16,20 +16,38 @@ facts are carried on every row here, and the geometry itself is delegated
 entirely to :func:`pulls.drill_plan_for_face`, which delegates in turn to
 :func:`pulls.pull_positions` — this module derives no coordinate of its own.
 
-What is checked before anything is printed
-------------------------------------------
+What is checked before anything is printed — and what is NOT
+------------------------------------------------------------
 Every hole position is a function of its face's height, so a wrong
 top/bottom-style or face-gap assumption puts every hole in the wrong place
-while looking perfectly plausible. :func:`cabinet.assert_face_heights_close`
-therefore runs UNCONDITIONALLY for every bay of every cabinet before a
-single row is built — the same discipline ``bench_card`` applies one
-document earlier, for the same reason it was added there.
+while looking perfectly plausible.
 
-On top of that, :func:`_assert_holes_on_their_faces` is a runtime
-post-condition in the spirit of ``cutlist._assert_placements_valid``: it
-re-checks each hole against the face it was computed for, referencing no
-other document. A hole that lands off its panel, or too close to an edge to
-have meat around it, raises rather than printing.
+Two mechanisms, and it matters which does what:
+
+* :func:`cabinet.assert_face_heights_close` runs unconditionally for every
+  bay before a row is built. **Be honest about its reach here.** In
+  ``bench_card`` it is load-bearing because the claims fed to it are
+  HAND-TYPED (``face_height_overrides``) and can genuinely disagree with the
+  live stack. Here every claim is derived from the same ``face_layout`` call
+  a few lines above, so for height it is close to a tautology — what it
+  really catches is a row-count or bay-index mismatch. It is kept for that,
+  and because a future caller that does supply independent heights gets the
+  check for free. **It cannot tell you the style you asked for is the style
+  the cabinet was actually built to** — nothing in software can.
+
+* What CAN be checked is whether the styles used differ from the ones the
+  saved project records, which is exactly the condition under which this
+  card describes a cabinet nobody wrote down. That is
+  :func:`_style_drift_warnings`, and it warns loudly rather than raising,
+  because overriding is a legitimate thing to do — a build's paperwork is
+  often behind its bench decisions.
+
+* :func:`_assert_holes_on_their_faces` is a runtime post-condition in the
+  spirit of ``cutlist._assert_placements_valid``: it re-checks each hole
+  against the face it was computed for, referencing no other document. A
+  hole that lands off its panel, or too close to an edge to have meat
+  around it, raises rather than printing. This one is not a tautology — it
+  measures the output, not the input.
 
 Pure Python: this module never touches the filesystem. ``pdf_bytes`` is
 returned in memory; the MCP tool handler in ``server.py`` is the only place
@@ -60,6 +78,7 @@ from .pulls import (
     FACE_DRILL_DATUM,
     FaceDrillPlan,
     STANDARD_FROM_TOP_MM,
+    door_leaf_pull_x,
     drill_plan_for_face,
 )
 
@@ -101,6 +120,13 @@ class FaceInstallRow:
     bay: int
     slot: int
     leaf: int
+    #: The face's position in CABINET coordinates, straight off its
+    #: FacePanel — x from the carcass's left edge, z from its underside.
+    #: Kept because an elevation drawn from row ORDER alone stacks a second
+    #: column on top of the first and draws a door pair's two leaves one
+    #: above the other: the picture stops being the cabinet.
+    x_mm: float
+    z_mm: float
     plan: FaceDrillPlan
     effective: EffectiveAssumptions
 
@@ -114,6 +140,11 @@ class FaceInstallRow:
             self.plan.pull_key,
             tuple((round(h.x_from_left_mm, 4), round(h.z_from_bottom_mm, 4))
                   for h in self.plan.holes),
+            # The screw is part of the instruction, not decoration: two
+            # cabinets with identical fronts over 12 mm and 21 mm boxes need
+            # different lengths and must NOT collapse into one "identical"
+            # block that prints only the first one's.
+            self.plan.screw,
         )
 
 
@@ -231,6 +262,12 @@ def plan_install(
         panels = face_layout(bays, **layout_kw)
         faces = [p for p in panels if p.kind in face_kinds]
 
+        leaf_counts: dict = {}
+        for q in faces:
+            if q.kind == "door":
+                leaf_counts[(q.bay, q.slot)] = (
+                    leaf_counts.get((q.bay, q.slot), 0) + 1)
+
         _top_style, _bottom_style = resolve_face_styles(
             bays[0], furniture_top=furniture_top,
             face_top_style=face_top_style, face_bottom_style=face_bottom_style)
@@ -242,10 +279,11 @@ def plan_install(
             edge_band_mode=cfg.edge_band_mode,
         )
 
-        # LOAD-BEARING. Every hole below is a function of a face height, so a
-        # bad style/gap assumption must raise here rather than produce a card
-        # full of plausible wrong numbers. Recomputed fresh under the same
-        # override contract; nothing is passed in precomputed.
+        # Catches a row-count / bay-index mismatch, and gives a future
+        # caller supplying independent heights the check for free. It is
+        # NOT a style check — see the module docstring; the claims here are
+        # derived from the same face_layout call above, so on height it is
+        # close to a tautology and must not be advertised as more.
         for bay_idx in range(len(bays)):
             bay_faces = [p for p in faces if p.bay == bay_idx]
             if not bay_faces:
@@ -262,6 +300,9 @@ def plan_install(
                 face_kinds=face_kinds, **layout_kw,
             )
 
+        warnings.extend(
+            _style_drift_warnings(cname, cfg, effective, face_gap))
+
         for p in sorted(faces, key=lambda q: (q.bay, q.z, q.leaf)):
             key = (drawer_pull if p.kind == "drawer_face" else door_pull)
             if key is None:
@@ -276,6 +317,24 @@ def plan_install(
             pull = get_pull(key)     # raises with the catalogue on a bad key
 
             label = _face_label(p)
+            # A door pull does NOT go on the leaf's centre line — it sits an
+            # inset in from the LATCH edge, the edge opposite the hinge,
+            # which is where a hand actually reaches. Only drawer faces are
+            # horizontally centred. The hinge-side rule is shared with the
+            # 3D builder (pulls.door_leaf_hinge_side) so the card places the
+            # hole on the edge the render draws it on.
+            x_override = None
+            if p.kind == "door":
+                # Per-OPENING hinge_side wins over the cabinet default —
+                # door.doors_from_cabinet_config honours it, and reading
+                # only the cabinet field mirrors a right-hung door's hole
+                # onto its hinge edge.
+                x_override = door_leaf_pull_x(
+                    p.width, pull, p.leaf,
+                    leaf_counts.get((p.bay, p.slot), 1),
+                    hinge_side=(_opening_hinge_side(bays, p)
+                                or cfg.door_hinge_side),
+                    inset_mm=cfg.door_pull_inset_mm)
             plan = drill_plan_for_face(
                 p.width, p.height, pull, key,
                 label=label,
@@ -284,6 +343,7 @@ def plan_install(
                                      if p.kind == "drawer_face" else 0.0),
                 vertical=vertical,
                 from_top_mm=from_top_mm,
+                x_override_mm=x_override,
                 edge_band_mode=cfg.edge_band_mode,
                 edge_band_thickness_mm=cfg.edge_band_thickness_mm,
             )
@@ -295,10 +355,52 @@ def plan_install(
                 warnings.append(f"{cname} {label}: {plan.screw.notes[0]}")
             rows.append(FaceInstallRow(
                 cabinet=cname, bay=p.bay, slot=p.slot, leaf=p.leaf,
-                plan=plan, effective=effective))
+                x_mm=p.x, z_mm=p.z, plan=plan, effective=effective))
 
     _assert_holes_on_their_faces(rows)
     return rows, warnings
+
+
+def _style_drift_warnings(cname, cfg, effective, face_gap_arg) -> list:
+    """Warn when this card was drawn to styles the project does not record.
+
+    The real hazard for this document is not arithmetic — it is a card drawn
+    under ``face_top_style="flush"`` for a cabinet whose saved config still
+    says ``plain``, because then the numbers describe a cabinet nobody wrote
+    down and the next person to regenerate gets different holes. No check can
+    know which one the physical carcass matches, so this reports the
+    divergence and names both sides instead of guessing.
+
+    A warning, never a raise: overriding is legitimate and a live build's
+    paperwork is routinely behind its bench decisions.
+    """
+    out: list = []
+    if effective.face_top_style != cfg.face_top_style:
+        out.append(
+            f"{cname}: drawn with face_top_style="
+            f"{effective.face_top_style!r}, but the saved project says "
+            f"{cfg.face_top_style!r}. The heights on this card are the "
+            f"{effective.face_top_style!r} ones. If that is what was built, "
+            "stamp it on the project so the next regeneration agrees.")
+    if effective.face_bottom_style != cfg.face_bottom_style:
+        out.append(
+            f"{cname}: drawn with face_bottom_style="
+            f"{effective.face_bottom_style!r}, but the saved project says "
+            f"{cfg.face_bottom_style!r}. Same caution.")
+    if face_gap_arg is not None and face_gap_arg != cfg.face_gap_mm:
+        out.append(
+            f"{cname}: drawn with a {face_gap_arg:g} mm face gap, but the "
+            f"saved project says {cfg.face_gap_mm:g} mm.")
+    return out
+
+
+def _opening_hinge_side(bays, panel):
+    """This panel's own opening's ``hinge_side``, or None if it sets none."""
+    try:
+        op = bays[panel.bay].openings[panel.slot]
+    except (IndexError, AttributeError):
+        return None
+    return getattr(op, "hinge_side", None)
 
 
 def _face_label(panel) -> str:
@@ -367,37 +469,36 @@ def _elevation_drawing(rows: "tuple[FaceInstallRow, ...]",
     appear in one and not the other. Scaled to fit both axes, like
     ``bench_card._donor_piece_drawing``.
     """
-    # Faces are stacked bottom-to-top in row order and laid out on their own
-    # cumulative axis, so the drawing needs no cabinet geometry — the gap
-    # drawn between them is a constant separator, not a claim about the
-    # build's real reveal (which is face_gap_mm and belongs to the table).
-    SEPARATOR_MM = 2.0
-    span_w = max(r.plan.face_width_mm for r in rows)
-    span_h = (sum(r.plan.face_height_mm for r in rows)
-              + SEPARATOR_MM * (len(rows) - 1))
+    # Every face is drawn at its OWN place in the cabinet, from the x/z the
+    # FacePanel gave it. Laying rows out on a cumulative axis instead put a
+    # second column above the first and a door pair's leaves one above the
+    # other — a picture that is not the cabinet the reader is standing at.
+    span_w = max(r.x_mm + r.plan.face_width_mm for r in rows)
+    span_h = max(r.z_mm + r.plan.face_height_mm for r in rows)
 
     scale = min(content_width / span_w, max_height / span_h)
     d = Drawing(span_w * scale, span_h * scale)
 
-    y = 0.0
-    for r in rows:                  # rows arrive bottom-to-top; draw upward
+    for r in rows:
         p = r.plan
+        x0, y0 = r.x_mm * scale, r.z_mm * scale
         w, h = p.face_width_mm * scale, p.face_height_mm * scale
-        d.add(Rect(0, y * scale, w, h,
+        d.add(Rect(x0, y0, w, h,
                    fillColor=_HexColor("#EFE7CF"),
                    strokeColor=_HexColor("#8a8a8a")))
         # Label in the face's top-left corner, NOT its middle: the middle is
         # where a centred hole's horizontal cross-hair runs, and the dashed
         # line struck straight through the text.
-        d.add(String(4, (y + p.face_height_mm) * scale - 10,
+        d.add(String(x0 + 4, y0 + h - 10,
                      p.label, fontSize=7, fillColor=_HexColor("#444444")))
         for hole in p.holes:
-            hx = hole.x_from_left_mm * scale
-            hy = (y + hole.z_from_bottom_mm) * scale
-            # Cross-hairs to the two edges the table quotes, then the bore.
-            d.add(Line(0, hy, hx, hy, strokeColor=_HexColor("#c0392b"),
+            hx = x0 + hole.x_from_left_mm * scale
+            hy = y0 + hole.z_from_bottom_mm * scale
+            # Cross-hairs run to THIS face's own edges — the two datums the
+            # table quotes — not to the cabinet's.
+            d.add(Line(x0, hy, hx, hy, strokeColor=_HexColor("#c0392b"),
                        strokeDashArray=[2, 2]))
-            d.add(Line(hx, y * scale, hx, hy,
+            d.add(Line(hx, y0, hx, hy,
                        strokeColor=_HexColor("#c0392b"), strokeDashArray=[2, 2]))
             d.add(Circle(hx, hy, max(1.6, hole.diameter_mm * scale / 2.0),
                          fillColor=_HexColor("#c0392b"),
@@ -406,8 +507,19 @@ def _elevation_drawing(rows: "tuple[FaceInstallRow, ...]",
                          f"{hole.z_from_bottom_mm:g} up / "
                          f"{hole.z_from_top_mm:g} down",
                          fontSize=6, fillColor=_HexColor("#7b241c")))
-        y += p.face_height_mm + SEPARATOR_MM
     return d
+
+
+def _assumptions_text(eff: "EffectiveAssumptions") -> str:
+    """One sentence naming the RESOLVED values a block was drawn under."""
+    return (
+        f"Face heights computed with face_top_style={eff.face_top_style!r}, "
+        f"face_bottom_style={eff.face_bottom_style!r}, face gap "
+        f"{eff.face_gap_mm:g} mm, over a {eff.box_front_thickness_mm:g} mm "
+        "drawer box front. Each height came from cabinet.face_layout under "
+        "exactly these assumptions and each hole was re-checked against its "
+        "own face before this page was written."
+    )
 
 
 def _dedupe_notes(rows: "tuple[FaceInstallRow, ...]") -> dict:
@@ -484,15 +596,17 @@ def _render_install_card_pdf(
     # The RESOLVED assumptions, off the rows themselves — not the call's
     # arguments, which are mostly None meaning "the cabinet's own" and would
     # print as None here, telling the reader nothing about what was drawn.
-    eff = groups[0][1][0].effective if groups and groups[0][1] else None
-    if eff is not None:
+    # Printed globally ONLY when every block agrees; otherwise each block
+    # states its own, because EffectiveAssumptions is per-cabinet and one
+    # cabinet's 2.5 mm gap must not be printed over another's 4.0.
+    all_eff = {r.effective for _n, rws in groups for r in rws}
+    if len(all_eff) == 1:
+        story.append(_Paragraph(_esc(_assumptions_text(next(iter(all_eff)))),
+                                small))
+    elif all_eff:
         story.append(_Paragraph(_esc(
-            f"Face heights computed with face_top_style="
-            f"{eff.face_top_style!r}, face_bottom_style="
-            f"{eff.face_bottom_style!r}, face gap {eff.face_gap_mm:g} mm — "
-            "each one was checked against cabinet.face_layout under exactly "
-            "these assumptions, and each hole re-checked against its own "
-            "face, before this page was written."), small))
+            "These cabinets were drawn under different assumptions — each "
+            "block states its own below."), small))
 
     story.append(_Paragraph("Datum — read this before measuring", h2))
     story.append(_Paragraph(_esc(FACE_DRILL_DATUM), norm))
@@ -502,6 +616,9 @@ def _render_install_card_pdf(
         if len(names) > 1:
             head += f"  (×{len(names)} — identical)"
         story.append(_Paragraph(_esc(head), h2))
+        if len(all_eff) > 1:
+            story.append(_Paragraph(
+                _esc(_assumptions_text(rows[0].effective)), small))
 
         data = [["Face", "Face W × H", "x from left", "up from bottom",
                  "down from top", "Bore Ø"]]
@@ -549,8 +666,9 @@ def _render_install_card_pdf(
 
         story.append(_elevation_drawing(rows, CW, PAGE[1] * 0.42))
         story.append(_Paragraph(_esc(
-            "Elevation, bottom face at the bottom. Dashed lines run to the "
-            "two edges the table measures from."), small))
+            "Front elevation — every face at its own place in the cabinet, "
+            "seen from the front. Dashed lines run to the two edges the "
+            "table measures from, on that face."), small))
 
         screws = _distinct_screws(rows)
         if screws:

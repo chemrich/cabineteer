@@ -3457,12 +3457,18 @@ async def list_tools() -> list[types.Tool]:
                 goes, measured from which edge.
 
                 Every face dimension is derived FRESH from
-                cabinet.face_layout for the named project/cabinets, and
-                cabinet.assert_face_heights_close runs UNCONDITIONALLY
-                before any row is built — a wrong face_top_style /
-                face_bottom_style / face_gap assumption RAISES rather than
-                printing a page of plausible wrong holes. Each hole is then
-                re-checked against its own face.
+                cabinet.face_layout for the named project/cabinets — nothing
+                is hand-typed — and every hole is then re-checked against
+                its own face, raising if one lands off the part or with too
+                little meat around it.
+
+                On assumptions, precisely: no check can know which
+                face_top_style / face_bottom_style the physical carcass was
+                actually built to. What IS reported, as a warning on the
+                card, is when the styles or gap used here DIFFER from the
+                ones the saved project records — the condition under which
+                this card describes a cabinet nobody wrote down and a later
+                regeneration would give different holes.
 
                 What the card carries per face:
                   - each hole from BOTH edges on BOTH axes (x from left and
@@ -5915,7 +5921,7 @@ async def _tool_design_legs(args: dict) -> list[types.TextContent]:
 def _drill_block(
     face_width_mm: float, face_height_mm: float, pull_key: str, *,
     face_thickness_mm: float, backer_thickness_mm: float,
-    vertical: str, from_top_mm,
+    vertical: str, from_top_mm, door_leaf: dict | None = None,
 ) -> dict:
     """Serialise one face's boring plan for a tool payload.
 
@@ -5927,16 +5933,37 @@ def _drill_block(
     """
     from .pulls import drill_plan_for_face
 
+    from .pulls import door_leaf_pull_x
+
     try:
         pull = get_pull(pull_key)
     except KeyError:
         return {}
-    plan = drill_plan_for_face(
-        face_width_mm, face_height_mm, pull, pull_key,
-        face_thickness_mm=face_thickness_mm,
-        backer_thickness_mm=backer_thickness_mm,
-        vertical=vertical, from_top_mm=from_top_mm,
-    )
+
+    # A door pull sits an inset in from the LATCH edge, never on the leaf's
+    # centre line. Omitting this centred every door hole and contradicted
+    # placements_per_leaf in this same payload.
+    x_override_mm = None
+    if door_leaf is not None:
+        x_override_mm = door_leaf_pull_x(
+            face_width_mm, pull, door_leaf["leaf"], door_leaf["n_leaves"],
+            hinge_side=door_leaf["hinge_side"],
+            inset_mm=door_leaf["inset_mm"])
+
+    try:
+        plan = drill_plan_for_face(
+            face_width_mm, face_height_mm, pull, pull_key,
+            face_thickness_mm=face_thickness_mm,
+            backer_thickness_mm=backer_thickness_mm,
+            vertical=vertical, from_top_mm=from_top_mm,
+            x_override_mm=x_override_mm,
+        )
+    except ValueError as exc:
+        # A from_top distance that does not land on THIS face is a fact
+        # about this slot, not a reason to abandon the whole cabinet. A
+        # mixed-height stack is exactly what from_top exists for, so one
+        # short front must not take the other four slots down with it.
+        return {"error": str(exc), "holes": []}
     out: dict[str, Any] = {
         "holes": [{
             "x_from_left_mm":   round(h.x_from_left_mm, 3),
@@ -5950,6 +5977,24 @@ def _drill_block(
         "suggestion_reason":  plan.suggestion_reason,
         "notes":              list(plan.notes),
     }
+    if door_leaf is not None and x_override_mm is not None:
+        from .pulls import door_pull_is_vertical, door_pull_x_center
+        legacy_x = door_pull_x_center(
+            face_width_mm, pull, door_leaf["hinge_side"],
+            door_leaf["inset_mm"])          # DoorConfig's own call: vertical=False
+        if abs(legacy_x - x_override_mm) > 0.01:
+            out["notes"].append(
+                f"BORE THIS ONE: {x_override_mm:g} mm from the left edge. "
+                f"'placements_per_leaf' in this same payload says "
+                f"{legacy_x:g} mm — {abs(legacy_x - x_override_mm):g} mm "
+                "away — because DoorConfig.pull_placements measures the "
+                "inset as if the pull lay HORIZONTALLY on the leaf, while "
+                "this pull is "
+                + ("mounted vertically on a door"
+                   if door_pull_is_vertical(pull) else "a knob")
+                + " and the 3D render draws it accordingly. Pre-existing "
+                "disagreement between those two paths, reported rather "
+                "than silently split.")
     if plan.screw is not None:
         s = plan.screw
         out["screw"] = {
@@ -6051,10 +6096,16 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     # only by coincidence, and the screw length reads it.
                     **({} if fp is None else {"face_thickness": fp.thickness}),
                 )
+                placement_error = None
                 try:
                     placements = dcfg.pull_placements
                 except KeyError:
                     placements = []
+                except ValueError as exc:
+                    # e.g. from_top_mm does not land on THIS face. A fact
+                    # about one slot, not a reason to abandon the cabinet.
+                    placements = []
+                    placement_error = str(exc)
                 issues = check_drawer_pull(dcfg)
                 drill = _drill_block(
                     dcfg.face_width, dcfg.face_height, pull_key,
@@ -6070,6 +6121,7 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     "placements":      _pull_placements_to_dicts(placements),
                     "count":           len(placements),
                     "drill":           drill,
+                    "placement_error": placement_error,
                     "issues":          _issues_to_dicts(issues),
                 })
 
@@ -6099,12 +6151,17 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     gap_top=_gap_tb,
                     gap_bottom=_gap_tb,
                 )
+                placement_error = None
                 try:
                     placements = dcfg.pull_placements
                     total = dcfg.total_pull_count
                 except KeyError:
                     placements = []
                     total = 0
+                except ValueError as exc:
+                    placements = []
+                    total = 0
+                    placement_error = str(exc)
                 issues = check_door_pull(dcfg)
                 drill = _drill_block(
                     dcfg.door_width, dcfg.door_height, pull_key,
@@ -6116,6 +6173,12 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                                        else 18.0),
                     # A door leaf is one panel: no sub-front behind it.
                     backer_thickness_mm=0.0,
+                    door_leaf={
+                        "leaf": 0, "n_leaves": num_doors,
+                        "hinge_side": (op.hinge_side
+                                       or cab_cfg.door_hinge_side),
+                        "inset_mm": cab_cfg.door_pull_inset_mm,
+                    },
                     vertical=door_pull_vertical, from_top_mm=door_from_top)
                 door_slots.append({
                     **base,
@@ -6128,6 +6191,7 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     "pulls_per_leaf":      len(placements),
                     "total_pulls":         total,
                     "drill":               drill,
+                    "placement_error":     placement_error,
                     "issues":              _issues_to_dicts(issues),
                 })
             # shelf / open slots contribute nothing

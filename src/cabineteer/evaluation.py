@@ -1647,8 +1647,15 @@ def _check_pull_common(
     return issues
 
 
-def check_drawer_pull(drawer_cfg: DrawerConfig) -> list[Issue]:
+def check_drawer_pull(drawer_cfg: DrawerConfig,
+                      where: str = "drawer") -> list[Issue]:
     """Validate the pull (if any) on a drawer face.
+
+    ``where`` labels the messages. It exists because these checks now run
+    once per OPENING from ``evaluate_cabinet``: with a hard-coded label a
+    five-drawer tower fitted with an over-long pull emitted five
+    byte-identical errors and no way to tell which front. Defaults to the
+    old bare "drawer" so every existing caller reads unchanged.
 
     Runs the fit / projection / knob-on-wide shared checks plus two
     drawer-specific signals:
@@ -1669,10 +1676,10 @@ def check_drawer_pull(drawer_cfg: DrawerConfig) -> list[Issue]:
             check="pull_unknown",
             severity=Severity.ERROR,
             message=(
-                f"drawer: pull_key '{drawer_cfg.pull_key}' is not in the catalog. "
-                f"See hardware.PULLS for valid ids."
+                f"{where}: pull_key '{drawer_cfg.pull_key}' is not in the "
+                f"catalog. See hardware.PULLS for valid ids."
             ),
-            part_a="drawer",
+            part_a=where,
         ))
         return issues
 
@@ -1681,11 +1688,11 @@ def check_drawer_pull(drawer_cfg: DrawerConfig) -> list[Issue]:
             check="pull_no_face",
             severity=Severity.WARNING,
             message=(
-                f"drawer: pull_key '{drawer_cfg.pull_key}' is set but "
+                f"{where}: pull_key '{drawer_cfg.pull_key}' is set but "
                 f"applied_face=False — no face to mount on; the pull will "
                 f"not be placed. Either add an applied face or clear pull_key."
             ),
-            part_a="drawer",
+            part_a=where,
         ))
         return issues  # fit checks are meaningless without a face
 
@@ -1695,7 +1702,7 @@ def check_drawer_pull(drawer_cfg: DrawerConfig) -> list[Issue]:
         pull=pull,
         pull_key=drawer_cfg.pull_key,
         pull_count=drawer_cfg.pull_count,
-        where="drawer",
+        where=where,
     ))
     return issues
 
@@ -1794,8 +1801,11 @@ def check_pull_screw_reach(cab_cfg) -> list[Issue]:
     return issues
 
 
-def check_door_pull(door_cfg: DoorConfig) -> list[Issue]:
+def check_door_pull(door_cfg: DoorConfig,
+                    where: str = "door") -> list[Issue]:
     """Validate the pull (if any) on a door panel.
+
+    ``where`` labels the messages — see :func:`check_drawer_pull`.
 
     Door pairs are checked against the *per-leaf* door_width — each leaf is
     its own face and carries its own pull, so the fit math operates on the
@@ -1812,14 +1822,18 @@ def check_door_pull(door_cfg: DoorConfig) -> list[Issue]:
             check="pull_unknown",
             severity=Severity.ERROR,
             message=(
-                f"door: pull_key '{door_cfg.pull_key}' is not in the catalog. "
-                f"See hardware.PULLS for valid ids."
+                f"{where}: pull_key '{door_cfg.pull_key}' is not in the "
+                f"catalog. See hardware.PULLS for valid ids."
             ),
-            part_a="door",
+            part_a=where,
         ))
         return issues
 
-    where = "door_pair_leaf" if door_cfg.num_doors == 2 else "door"
+    # A pair's numbers are PER LEAF, so say so — but keep the caller's
+    # locator when it gave one, since "which door" is the question a
+    # cabinet-level report has to answer.
+    if door_cfg.num_doors == 2:
+        where = f"{where} leaf" if where != "door" else "door_pair_leaf"
     issues.extend(_check_pull_common(
         face_width_mm=door_cfg.door_width,
         face_height_mm=door_cfg.door_height,
@@ -2726,7 +2740,8 @@ def evaluate_cabinet(
             # `if drawer_assemblies:` — the CadQuery path — so a pull too
             # long for its face evaluated CLEAN on every document Charlie
             # prints. Same wiring gap #89 closed for the joinery checks.
-            all_issues.extend(check_drawer_pull(dcfg))
+            all_issues.extend(
+                check_drawer_pull(dcfg, where=f"drawer[{_bay}][{_slot}]"))
         elif op.opening_type in ("door", "door_pair") and not door_configs:
             # Auto-generate door check from opening data when caller didn't
             # provide explicit door_configs — covers multi-column designs.
@@ -2747,7 +2762,8 @@ def evaluate_cabinet(
             all_issues.extend(check_door_dimensions(dcfg_door))
             if num_doors == 2:
                 all_issues.extend(check_door_pair_width(dcfg_door))
-            all_issues.extend(check_door_pull(dcfg_door))
+            all_issues.extend(
+                check_door_pull(dcfg_door, where=f"door[{_bay}][{_slot}]"))
 
     all_issues.extend(check_pull_screw_reach(cab_cfg))
 
