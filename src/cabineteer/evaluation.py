@@ -1700,6 +1700,100 @@ def check_drawer_pull(drawer_cfg: DrawerConfig) -> list[Issue]:
     return issues
 
 
+def check_pull_screw_reach(cab_cfg) -> list[Issue]:
+    """Flag pulls whose mounting screw cannot cross the stack it must cross.
+
+    On an applied false front the screw crosses TWO panels — the face and
+    the drawer box's sub-front — before it reaches the pull's tapped hole.
+    On Charlie's 18 mm faces over 12 mm boxes that is 30 mm, and the 1″
+    screw that ships in the hardware box reaches 25.4 mm: it never touches
+    the pull. Nothing in the BOM or on any drawing said so before 2026-09,
+    because no code held the pull's screw length at all.
+
+    ERROR when no stocked length reaches at all; WARNING when the chosen
+    length would run past a pull whose tapped depth the catalog states
+    (it bottoms out and the pull never tightens to the face).
+
+    Doors are checked too, with no backer: a door leaf is a single panel.
+    """
+    from .hardware import pull_screw_plan
+    from .cabinet import bays_from_config, face_layout
+
+    issues: list[Issue] = []
+
+    panels = face_layout(bays_from_config(cab_cfg))
+    faces = {(q.bay, q.slot): q for q in panels
+             if q.kind in ("drawer_face", "door") and q.leaf == 0}
+
+    stacks: list[tuple[int, list]] = (
+        [(i, list(c.openings)) for i, c in enumerate(cab_cfg.columns)]
+        if getattr(cab_cfg, "columns", None)
+        else [(0, list(getattr(cab_cfg, "openings", [])))]
+    )
+
+    for bay, stack in stacks:
+        for slot, op in enumerate(stack):
+            if op.opening_type == "drawer":
+                key = op.pull_key or cab_cfg.drawer_pull
+                backer = float(cab_cfg.drawer_box_thickness)
+                where = f"drawer[{bay}][{slot}]"
+            elif op.opening_type in ("door", "door_pair"):
+                key = op.pull_key or cab_cfg.door_pull
+                backer = 0.0          # a door leaf is one panel, no sub-front
+                where = f"door[{bay}][{slot}]"
+            else:
+                continue
+            if not key:
+                continue
+            try:
+                pull = get_pull(key)
+            except KeyError:
+                continue              # reported by check_drawer_pull / check_door_pull
+            fp = faces.get((bay, slot))
+            if fp is None:
+                continue
+            plan = pull_screw_plan(pull, fp.thickness, backer)
+            if plan is None:
+                continue              # flush pull, routed in, no screw
+
+            if not plan.fits:
+                issues.append(Issue(
+                    check="pull_screw_reach",
+                    severity=Severity.ERROR,
+                    message=(
+                        f"{where}: pull '{key}' needs a {plan.thread} screw "
+                        f"through {plan.stack_mm:g} mm of stock "
+                        f"({fp.thickness:g} mm face"
+                        + (f" + {backer:g} mm drawer box front" if backer else "")
+                        + f"), but the longest stocked length is "
+                        f"{plan.length_label} ({plan.length_mm:g} mm) — it "
+                        f"leaves {plan.engagement_mm:.1f} mm of thread. "
+                        "Order a longer screw or counterbore the box front."
+                    ),
+                    part_a=where,
+                    value=plan.stack_mm,
+                    limit=plan.length_mm,
+                ))
+            elif (pull.thread_depth_mm is not None
+                    and plan.engagement_mm > pull.thread_depth_mm):
+                issues.append(Issue(
+                    check="pull_screw_bottoms_out",
+                    severity=Severity.WARNING,
+                    message=(
+                        f"{where}: the {plan.length_label} screw for "
+                        f"'{key}' leaves {plan.engagement_mm:.1f} mm of "
+                        f"thread but the pull is tapped only "
+                        f"{pull.thread_depth_mm:g} mm deep — it bottoms out "
+                        "and the pull will not pull tight against the face."
+                    ),
+                    part_a=where,
+                    value=plan.engagement_mm,
+                    limit=float(pull.thread_depth_mm),
+                ))
+
+    return issues
+
+
 def check_door_pull(door_cfg: DoorConfig) -> list[Issue]:
     """Validate the pull (if any) on a door panel.
 
@@ -2567,24 +2661,40 @@ def evaluate_cabinet(
     # passed: the check must validate the SAME geometry the cutlist and
     # render produce (top/bottom style, transition extension included).
     from .cabinet import bays_from_config as _bays_from_config
+    from .cabinet import face_layout as _face_layout
+    _bays = _bays_from_config(cab_cfg)
     all_issues.extend(check_face_clearances(
-        _bays_from_config(cab_cfg),
+        _bays,
         divider_thickness=cab_cfg.side_thickness,
         face_gap=cab_cfg.face_gap_mm,
     ))
 
+    # The REAL face/leaf rectangles, from the one geometry source. The pull
+    # checks below run on these, not on DrawerConfig/DoorConfig's own legacy
+    # overlay bases — a pull is fitted to the face that actually gets
+    # drilled, and those two numbers differ by up to 20 mm on a flush build.
+    _pull_panels = _face_layout(_bays)
+    _face_rects = {(q.bay, q.slot): q for q in _pull_panels
+                   if q.kind == "drawer_face"}
+    _door_rects = {(q.bay, q.slot): q for q in _pull_panels
+                   if q.kind == "door" and q.leaf == 0}
+
     # Hardware constraints checked parametrically — no assembly required.
+    # (bay, slot) is carried so each opening can be matched to its own face
+    # rectangle above; before 2026-09 this loop had no index and the pull
+    # checks could not be wired to it at all.
     _openings_to_check = []
     if cab_cfg.columns:
-        for col in cab_cfg.columns:
-            for op in col.openings:
-                _openings_to_check.append((op, col.width_mm))
+        for _bay, col in enumerate(cab_cfg.columns):
+            for _slot, op in enumerate(col.openings):
+                _openings_to_check.append((op, col.width_mm, _bay, _slot))
     else:
-        for op in cab_cfg.openings:
-            _openings_to_check.append((op, cab_cfg.interior_width))
+        for _slot, op in enumerate(cab_cfg.openings):
+            _openings_to_check.append((op, cab_cfg.interior_width, 0, _slot))
 
-    for op, opening_width in _openings_to_check:
+    for op, opening_width, _bay, _slot in _openings_to_check:
         if op.opening_type == "drawer":
+            _fp = _face_rects.get((_bay, _slot))
             dcfg = DrawerConfig(
                 opening_width=opening_width,
                 opening_height=op.height_mm,
@@ -2600,24 +2710,46 @@ def evaluate_cabinet(
                 # the path any of Charlie's paper goes through.
                 joinery_style=cab_cfg.drawer_joinery,
                 corner_lip_mm=cab_cfg.drawer_corner_lip_mm,
+                # Drive face_width/face_height to the real panel via the
+                # overlay knobs — the same transform _tool_design_pulls uses,
+                # so the evaluator and the pull tool judge one rectangle.
+                **({} if _fp is None else {
+                    "face_overlay_sides": (_fp.width - opening_width) / 2.0,
+                    "face_overlay_top": (_fp.height - op.height_mm) / 2.0,
+                    "face_overlay_bottom": (_fp.height - op.height_mm) / 2.0,
+                    "face_thickness": _fp.thickness,
+                }),
             )
             all_issues.extend(check_drawer_hardware_clearances(dcfg))
             all_issues.extend(check_drawer_joinery(dcfg))
+            # Wired 2026-09. Before this, check_drawer_pull ran only behind
+            # `if drawer_assemblies:` — the CadQuery path — so a pull too
+            # long for its face evaluated CLEAN on every document Charlie
+            # prints. Same wiring gap #89 closed for the joinery checks.
+            all_issues.extend(check_drawer_pull(dcfg))
         elif op.opening_type in ("door", "door_pair") and not door_configs:
             # Auto-generate door check from opening data when caller didn't
             # provide explicit door_configs — covers multi-column designs.
             num_doors = op.num_doors or (2 if op.opening_type == "door_pair" else 1)
+            _leaf = _door_rects.get((_bay, _slot))
+            _gap_tb = ((op.height_mm - _leaf.height) / 2.0
+                       if _leaf is not None else 2.0)
             dcfg_door = DoorConfig(
                 opening_width=opening_width,
                 opening_height=op.height_mm,
                 num_doors=num_doors,
                 hinge_key=op.hinge_key or cab_cfg.door_hinge,
                 pull_key=op.pull_key or cab_cfg.door_pull,
+                gap_top=_gap_tb,
+                gap_bottom=_gap_tb,
             )
             all_issues.extend(check_door_hinge_count(dcfg_door))
             all_issues.extend(check_door_dimensions(dcfg_door))
             if num_doors == 2:
                 all_issues.extend(check_door_pair_width(dcfg_door))
+            all_issues.extend(check_door_pull(dcfg_door))
+
+    all_issues.extend(check_pull_screw_reach(cab_cfg))
 
     # ── Drawer hardware + joinery checks (geometry-dependent) ────────────
     if drawer_assemblies:

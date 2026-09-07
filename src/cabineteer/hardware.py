@@ -1304,6 +1304,34 @@ class PullSpec:
     length_mm: float              # overall pull length
     projection_mm: float          # stand-off from face
     tags: tuple[str, ...] = ()
+    # ``thread_depth_mm`` is how deep the pull's own tapped hole is — the
+    # length of screw it can swallow. It decides whether a given screw
+    # BOTTOMS OUT (too long: the pull stands off the face and never
+    # tightens) as opposed to merely being too short. It is genuinely
+    # per-SKU and most catalogs do not publish it, so the default is None
+    # meaning UNSOURCED: pull_screw_plan then reports the stack and the
+    # length it needs and says to verify against the hardware in hand,
+    # rather than inventing a depth. Same convention as the Salice
+    # bottom_recess — say it is unknown, do not guess.
+    thread_depth_mm: Optional[float] = None
+    # Clearance-hole diameter through the face. None resolves to
+    # STANDARD_PULL_BORE_MM (3/16", the 8-32 clearance) via bore_diameter.
+    bore_diameter_mm: Optional[float] = None
+
+    @property
+    def bore_diameter(self) -> float:
+        """Clearance-hole diameter through the face, in mm.
+
+        Falls back to :data:`STANDARD_PULL_BORE_MM` when the catalog entry
+        does not state one — virtually all North-American cabinet pulls and
+        knobs take an 8-32 machine screw, and 3/16″ is its clearance hole.
+        Flush pulls have no through-hole and return 0.
+        """
+        if self.mount_style is MountStyle.FLUSH:
+            return 0.0
+        if self.bore_diameter_mm is not None:
+            return float(self.bore_diameter_mm)
+        return STANDARD_PULL_BORE_MM
 
     @property
     def hole_count(self) -> int:
@@ -1329,6 +1357,162 @@ class PullSpec:
     @property
     def is_knob(self) -> bool:
         return self.mount_style is MountStyle.KNOB
+
+
+# ── Pull / knob mounting screws ──────────────────────────────────────────────
+#
+# A pull screw is driven from BEHIND: it crosses everything between the back
+# of the assembly and the show face, then threads into the pull's own tapped
+# hole. On an applied (false) front that stack is TWO panels — the drawer
+# box's sub-front and the false front — which is why the 1" screw that ships
+# in the hardware box is routinely too short on a furniture drawer and why
+# this is computed rather than assumed.
+#
+#     required length  =  face thickness
+#                      +  backer thickness (drawer box front, 0 if none)
+#                      +  thread engagement into the pull
+#
+# Nothing here is a manufacturer spec; 8-32 is simply the thread virtually
+# every North-American cabinet pull and knob is tapped for, and the stock
+# lengths are what the fastener aisle actually carries.
+
+KNOB_SCREW_THREAD: str = "8-32"
+"""Thread virtually all North-American cabinet pulls and knobs are tapped for."""
+
+KNOB_SCREW_MAJOR_DIA_MM: float = 4.166
+"""Major diameter of an 8-32 screw (0.164″)."""
+
+STANDARD_PULL_BORE_MM: float = 4.7625
+"""3/16″ — the clearance hole for an 8-32 screw through the face."""
+
+MIN_THREAD_ENGAGEMENT_MM: float = 6.0
+"""Least thread that may be left in the pull — about 1.5 × the major diameter.
+
+Below this the screw is holding on a couple of threads in a zinc-alloy
+casting and will strip.
+"""
+
+TARGET_THREAD_ENGAGEMENT_MM: float = 8.0
+"""Engagement aimed for when choosing a stock length (about 2 × major dia)."""
+
+PULL_SCREW_STOCK_LENGTHS_MM: tuple[float, ...] = (
+    25.4,    # 1"
+    31.75,   # 1-1/4"
+    38.1,    # 1-1/2"
+    44.45,   # 1-3/4"
+    50.8,    # 2"
+    63.5,    # 2-1/2"
+    76.2,    # 3"
+)
+"""Machine-screw lengths a cabinet-hardware supplier actually stocks.
+
+Kept as literal data, in the same spirit as ``BLUM_UNDERMOUNT_WIDTH_DEDUCTION``:
+the answer must be a length that can be BOUGHT, so the set of purchasable
+lengths is the input, not something a formula rounds to.
+"""
+
+_SCREW_LENGTH_LABELS: dict[float, str] = {
+    25.4: '1"', 31.75: '1-1/4"', 38.1: '1-1/2"', 44.45: '1-3/4"',
+    50.8: '2"', 63.5: '2-1/2"', 76.2: '3"',
+}
+
+
+@dataclass(frozen=True)
+class PullScrewPlan:
+    """The mounting screw for one pull, sized to the stack it must cross.
+
+    ``stack_mm`` is everything the screw crosses before it reaches the pull
+    (face + backer).  ``engagement_mm`` is what is left to thread into the
+    pull at the chosen length — negative when nothing in
+    :data:`PULL_SCREW_STOCK_LENGTHS_MM` is long enough, which is exactly the
+    case ``fits=False`` reports.
+    """
+    thread: str
+    stack_mm: float
+    length_mm: float
+    length_label: str
+    engagement_mm: float
+    bore_diameter_mm: float
+    screws_per_pull: int
+    fits: bool
+    notes: tuple[str, ...] = ()
+
+
+def pull_screw_plan(
+    pull: "PullSpec",
+    face_thickness_mm: float,
+    backer_thickness_mm: float = 0.0,
+) -> Optional[PullScrewPlan]:
+    """Size the mounting screw for ``pull`` through the given stack.
+
+    ``backer_thickness_mm`` is the drawer box's sub-front on an applied false
+    front (0 for an integral front or a door).  Returns ``None`` for a flush
+    pull, which is routed in and has no through-screw.
+
+    Picks the shortest stocked length that leaves at least
+    :data:`TARGET_THREAD_ENGAGEMENT_MM` in the pull, falling back to the
+    shortest that clears :data:`MIN_THREAD_ENGAGEMENT_MM`, and reports
+    ``fits=False`` when even the longest stocked screw cannot reach.  A screw
+    that would run deeper than the pull's own ``thread_depth_mm`` is flagged
+    in ``notes`` — too long is its own failure (the pull bottoms out and
+    never pulls tight against the face), not a safe over-spec.
+    """
+    if pull.mount_style is MountStyle.FLUSH:
+        return None
+
+    stack = float(face_thickness_mm) + float(backer_thickness_mm)
+    notes: list[str] = []
+
+    target = stack + TARGET_THREAD_ENGAGEMENT_MM
+    minimum = stack + MIN_THREAD_ENGAGEMENT_MM
+    candidates = [L for L in PULL_SCREW_STOCK_LENGTHS_MM if L >= target]
+    if not candidates:
+        candidates = [L for L in PULL_SCREW_STOCK_LENGTHS_MM if L >= minimum]
+        if candidates:
+            notes.append(
+                f"No stocked length leaves the {TARGET_THREAD_ENGAGEMENT_MM:g} mm "
+                f"target engagement; this one clears the "
+                f"{MIN_THREAD_ENGAGEMENT_MM:g} mm minimum."
+            )
+    fits = bool(candidates)
+    length = min(candidates) if candidates else max(PULL_SCREW_STOCK_LENGTHS_MM)
+    engagement = length - stack
+
+    if not fits:
+        notes.append(
+            f"Stack is {stack:g} mm and the longest stocked "
+            f"{KNOB_SCREW_THREAD} screw is {_SCREW_LENGTH_LABELS[length]} "
+            f"({length:g} mm) — that leaves {engagement:g} mm of thread. "
+            "Order a longer screw, or counterbore the back of the drawer "
+            "box front to shorten the stack."
+        )
+
+    if pull.thread_depth_mm is None:
+        notes.append(
+            f"Engagement into the pull is {engagement:.1f} mm. This pull's "
+            "tapped depth is not in the catalog — check the screw is not "
+            "bottoming out before you tighten it (the pull will stand proud "
+            "of the face if it is)."
+        )
+    elif engagement > pull.thread_depth_mm:
+        notes.append(
+            f"Engagement {engagement:.1f} mm exceeds this pull's tapped depth "
+            f"({pull.thread_depth_mm:g} mm) — the screw will BOTTOM OUT and "
+            "the pull will never tighten against the face. Use the next "
+            "shorter length or a washer behind the head."
+        )
+
+    return PullScrewPlan(
+        thread=KNOB_SCREW_THREAD,
+        stack_mm=stack,
+        length_mm=length,
+        length_label=_SCREW_LENGTH_LABELS[length],
+        engagement_mm=engagement,
+        bore_diameter_mm=pull.bore_diameter,
+        screws_per_pull=pull.hole_count,
+        fits=fits,
+        notes=tuple(notes),
+    )
 
 
 # ─── Catalog loader ──────────────────────────────────────────────────────────
@@ -1392,6 +1576,16 @@ def _load_pulls_from_catalog(catalog_path=None) -> dict[str, PullSpec]:
             length_mm=float(dims["length_mm"]),
             projection_mm=float(dims["projection_mm"]),
             tags=tuple(entry.get("tags", ())),
+            # Both optional and both meaningful when absent — see PullSpec.
+            # A catalog entry that omits thread_depth_mm is saying "not
+            # published for this SKU", which pull_screw_plan reports rather
+            # than papering over with a default.
+            thread_depth_mm=(
+                float(dims["thread_depth_mm"])
+                if dims.get("thread_depth_mm") is not None else None),
+            bore_diameter_mm=(
+                float(dims["bore_diameter_mm"])
+                if dims.get("bore_diameter_mm") is not None else None),
         )
     return out
 

@@ -116,6 +116,7 @@ from .drawer import DrawerConfig, box_config_for_opening as _box_config_for_open
 from .evaluation import Issue, Severity, evaluate_cabinet
 from .hardware import (HINGES, SLIDES, LEGS, PULLS, ClearanceReference, OverlayType,
                        LegPattern, get_leg, get_pull, price_for)
+from .pulls import FACE_DRILL_DATUM
 from .joinery import (
     CarcassJoinery,
     DrawerJoineryStyle,
@@ -1224,7 +1225,7 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "pull_vertical": {
                         "type": "string",
-                        "enum": ["center", "upper_third", "lower_third"],
+                        "enum": ["center", "upper_third", "lower_third", "from_top"],
                         "description": "Vertical placement policy on the door face.",
                         "default": "center",
                     },
@@ -1318,7 +1319,7 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "pull_vertical": {
                         "type": "string",
-                        "enum": ["center", "upper_third", "lower_third"],
+                        "enum": ["center", "upper_third", "lower_third", "from_top"],
                         "description": "Vertical placement policy on the drawer face.",
                         "default": "center",
                     },
@@ -2809,13 +2810,23 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "drawer_pull_vertical": {
                         "type": "string",
-                        "enum": ["center", "upper_third", "lower_third"],
+                        "enum": ["center", "upper_third", "lower_third", "from_top"],
                         "default": "center",
+                        "description": 'Where the pull sits vertically on the face. \'center\' (default) is half the face height. \'upper_third\'/\'lower_third\' are PROPORTIONS of each face, so they give a different distance-from-top on every face height in a stack. \'from_top\' is a FIXED distance down from the top edge (see *_pull_from_top_mm) — the shop convention for drawer fronts taller than about 10", and the only policy that holds one number across a mixed-height stack.',
+                    },
+                    "drawer_pull_from_top_mm": {
+                        "type": "number",
+                        "description": 'Distance in mm down from the face\'s TOP edge, used only when the matching *_pull_vertical is \'from_top\'. Omit for the 2-1/2" (63.5 mm) default; the published convention is a 2-3" band (50.8-76.2 mm). Errors if it does not land on the face.',
                     },
                     "door_pull_vertical": {
                         "type": "string",
-                        "enum": ["center", "upper_third", "lower_third"],
+                        "enum": ["center", "upper_third", "lower_third", "from_top"],
                         "default": "center",
+                        "description": 'Where the pull sits vertically on the face. \'center\' (default) is half the face height. \'upper_third\'/\'lower_third\' are PROPORTIONS of each face, so they give a different distance-from-top on every face height in a stack. \'from_top\' is a FIXED distance down from the top edge (see *_pull_from_top_mm) — the shop convention for drawer fronts taller than about 10", and the only policy that holds one number across a mixed-height stack.',
+                    },
+                    "door_pull_from_top_mm": {
+                        "type": "number",
+                        "description": 'Distance in mm down from the face\'s TOP edge, used only when the matching *_pull_vertical is \'from_top\'. Omit for the 2-1/2" (63.5 mm) default; the published convention is a 2-3" band (50.8-76.2 mm). Errors if it does not land on the face.',
                     },
                     "pull_preset": {
                         "type": "string",
@@ -3431,6 +3442,114 @@ async def list_tools() -> list[types.Tool]:
                     "name": {"type": "string", "default": "bench_card"},
                 },
                 "required": ["cabinet_names", "donor_pieces"],
+            },
+        ),
+        types.Tool(
+            name="generate_hardware_install_card",
+            description=textwrap.dedent("""\
+                Generate a printable HARDWARE INSTALLATION CARD (PDF): where
+                to bore every pull / knob hole on a project's drawer fronts
+                and door leaves.
+
+                This is the third bench document, after the cutlist ("what
+                stock to buy") and the bench card ("re-cut these faces from
+                these boards"). It answers the last question: where the bit
+                goes, measured from which edge.
+
+                Every face dimension is derived FRESH from
+                cabinet.face_layout for the named project/cabinets, and
+                cabinet.assert_face_heights_close runs UNCONDITIONALLY
+                before any row is built — a wrong face_top_style /
+                face_bottom_style / face_gap assumption RAISES rather than
+                printing a page of plausible wrong holes. Each hole is then
+                re-checked against its own face.
+
+                What the card carries per face:
+                  - each hole from BOTH edges on BOTH axes (x from left and
+                    right, z from bottom and top), metric + imperial
+                  - the bore diameter, and the machine-screw length sized to
+                    the real stack (face + drawer box front) — the 1" screw
+                    in the hardware box does not reach through an 18 mm face
+                    over a 12 mm box
+                  - a front elevation with every hole marked
+                  - which convention the placement follows, and where the
+                    published guidance would suggest otherwise
+
+                drawer_pull / door_pull override the cabinets' configured
+                keys WITHOUT touching the saved project — use them to card a
+                knob against a build whose stored config still says bar pull.
+
+                ── WORKFLOW ──
+                Call AFTER the faces are cut and the carcass is assembled.
+                Written to ~/.cabineteer/install_cards/<project>/.
+            """),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project_name": {
+                        "type": "string",
+                        "description": "Saved project to load (see list_projects).",
+                    },
+                    "project": {
+                        "type": "object",
+                        "description": "Inline project payload instead of project_name.",
+                    },
+                    "cabinet_names": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": (
+                            "Which cabinets in the project to card. Cabinets "
+                            "whose entire hole set is identical collapse into "
+                            "one ×N block."
+                        ),
+                    },
+                    "drawer_pull": {
+                        "type": "string",
+                        "description": (
+                            "Pull/knob catalog key for every drawer face, "
+                            "overriding the cabinets' own. Omit to use each "
+                            "cabinet's configured drawer_pull."
+                        ),
+                    },
+                    "door_pull": {
+                        "type": "string",
+                        "description": "Same, for door leaves.",
+                    },
+                    "vertical": {
+                        "type": "string",
+                        "enum": ["center", "upper_third", "lower_third", "from_top"],
+                        "default": "center",
+                        "description": (
+                            "Vertical placement. 'center' is half the face "
+                            "height — the same number from either edge, so "
+                            "it self-corrects against the piece in hand. "
+                            "'from_top' is a fixed distance down from the "
+                            "top edge (see from_top_mm), the convention for "
+                            "fronts taller than about 10\" and the only "
+                            "policy that holds one number across a "
+                            "mixed-height stack."
+                        ),
+                    },
+                    "from_top_mm": {
+                        "type": "number",
+                        "description": (
+                            "Distance down from the top edge for "
+                            "vertical='from_top'. Default 63.5 (2-1/2\"); "
+                            "the published band is 50.8-76.2 (2-3\")."
+                        ),
+                    },
+                    "face_gap_mm": {
+                        "type": "number",
+                        "description": (
+                            "Override the reveal between stacked faces. Omit "
+                            "to use each cabinet's stored face_gap_mm."
+                        ),
+                    },
+                    **_face_style_schema(),
+                    "paper": {"type": "string", "enum": ["letter", "a4"], "default": "letter"},
+                    "title": {"type": "string", "default": "Hardware Installation"},
+                    "name": {"type": "string", "default": "install_card"},
+                },
+                "required": ["cabinet_names"],
             },
         ),
         types.Tool(
@@ -5792,6 +5911,61 @@ async def _tool_design_legs(args: dict) -> list[types.TextContent]:
 
 # ── design_pulls ──────────────────────────────────────────────────────────────
 
+
+def _drill_block(
+    face_width_mm: float, face_height_mm: float, pull_key: str, *,
+    face_thickness_mm: float, backer_thickness_mm: float,
+    vertical: str, from_top_mm,
+) -> dict:
+    """Serialise one face's boring plan for a tool payload.
+
+    Delegates to ``pulls.drill_plan_for_face``, the same function
+    ``install_card`` builds its bench PDF from, so the JSON a caller reads
+    and the paper Charlie carries to the drill press can never disagree.
+    Returns ``{}`` for a pull that has no through-holes or an unknown key —
+    the fit/unknown-key cases are already reported as Issues.
+    """
+    from .pulls import drill_plan_for_face
+
+    try:
+        pull = get_pull(pull_key)
+    except KeyError:
+        return {}
+    plan = drill_plan_for_face(
+        face_width_mm, face_height_mm, pull, pull_key,
+        face_thickness_mm=face_thickness_mm,
+        backer_thickness_mm=backer_thickness_mm,
+        vertical=vertical, from_top_mm=from_top_mm,
+    )
+    out: dict[str, Any] = {
+        "holes": [{
+            "x_from_left_mm":   round(h.x_from_left_mm, 3),
+            "x_from_right_mm":  round(h.x_from_right_mm, 3),
+            "z_from_bottom_mm": round(h.z_from_bottom_mm, 3),
+            "z_from_top_mm":    round(h.z_from_top_mm, 3),
+            "diameter_mm":      round(h.diameter_mm, 3),
+        } for h in plan.holes],
+        "vertical_basis":     plan.vertical_basis,
+        "suggested_policy":   plan.suggested_policy,
+        "suggestion_reason":  plan.suggestion_reason,
+        "notes":              list(plan.notes),
+    }
+    if plan.screw is not None:
+        s = plan.screw
+        out["screw"] = {
+            "thread":            s.thread,
+            "length_mm":         s.length_mm,
+            "length_label":      s.length_label,
+            "stack_mm":          s.stack_mm,
+            "engagement_mm":     round(s.engagement_mm, 2),
+            "bore_diameter_mm":  round(s.bore_diameter_mm, 3),
+            "screws_per_pull":   s.screws_per_pull,
+            "fits":              s.fits,
+            "notes":             list(s.notes),
+        }
+    return out
+
+
 async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
     """Compute per-slot pull placements + cabinet-level pull issues + BOM.
 
@@ -5811,6 +5985,8 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
     # Tool-only knobs that don't live on CabinetConfig — strip before building.
     drawer_pull_vertical = args.pop("drawer_pull_vertical", "center")
     door_pull_vertical   = args.pop("door_pull_vertical",   "center")
+    drawer_from_top      = args.pop("drawer_pull_from_top_mm", None)
+    door_from_top        = args.pop("door_pull_from_top_mm",   None)
 
     try:
         cab_cfg = _build_cabinet_config(args)
@@ -5863,18 +6039,28 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     slide_key=op.slide_key or cab_cfg.drawer_slide,
                     pull_key=pull_key,
                     pull_vertical=drawer_pull_vertical,
+                    pull_from_top_mm=drawer_from_top,
                     face_overlay_sides=((fp.width - interior_width) / 2
                                         if fp else 10.0),
                     face_overlay_top=((fp.height - opening_h) / 2
                                       if fp else 3.0),
                     face_overlay_bottom=((fp.height - opening_h) / 2
                                          if fp else 3.0),
+                    # From the SAME panel as the width and height above.
+                    # Left on the 18.0 default it agreed with face_layout
+                    # only by coincidence, and the screw length reads it.
+                    **({} if fp is None else {"face_thickness": fp.thickness}),
                 )
                 try:
                     placements = dcfg.pull_placements
                 except KeyError:
                     placements = []
                 issues = check_drawer_pull(dcfg)
+                drill = _drill_block(
+                    dcfg.face_width, dcfg.face_height, pull_key,
+                    face_thickness_mm=dcfg.face_thickness,
+                    backer_thickness_mm=cab_cfg.drawer_box_thickness,
+                    vertical=drawer_pull_vertical, from_top_mm=drawer_from_top)
                 drawer_slots.append({
                     **base,
                     "face_width_mm":   dcfg.face_width,
@@ -5883,6 +6069,7 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     "vertical_policy": drawer_pull_vertical,
                     "placements":      _pull_placements_to_dicts(placements),
                     "count":           len(placements),
+                    "drill":           drill,
                     "issues":          _issues_to_dicts(issues),
                 })
 
@@ -5908,6 +6095,7 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     hinge_key=hinge_key,
                     pull_key=pull_key,
                     pull_vertical=door_pull_vertical,
+                    pull_from_top_mm=door_from_top,
                     gap_top=_gap_tb,
                     gap_bottom=_gap_tb,
                 )
@@ -5918,6 +6106,17 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     placements = []
                     total = 0
                 issues = check_door_pull(dcfg)
+                drill = _drill_block(
+                    dcfg.door_width, dcfg.door_height, pull_key,
+                    # The LEAF's own thickness, off the panel that sized it.
+                    # This read cab_cfg.side_thickness (the carcass side)
+                    # until 2026-09-07 — equal on every current design,
+                    # which is how a wrong provenance stays invisible.
+                    face_thickness_mm=(_leaf.thickness if _leaf is not None
+                                       else 18.0),
+                    # A door leaf is one panel: no sub-front behind it.
+                    backer_thickness_mm=0.0,
+                    vertical=door_pull_vertical, from_top_mm=door_from_top)
                 door_slots.append({
                     **base,
                     "num_doors":           num_doors,
@@ -5928,6 +6127,7 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
                     "placements_per_leaf": _pull_placements_to_dicts(placements),
                     "pulls_per_leaf":      len(placements),
                     "total_pulls":         total,
+                    "drill":               drill,
                     "issues":              _issues_to_dicts(issues),
                 })
             # shelf / open slots contribute nothing
@@ -5952,6 +6152,12 @@ async def _tool_design_pulls(args: dict) -> list[types.TextContent]:
         "door_pull":            cab_cfg.door_pull,
         "drawer_pull_vertical": drawer_pull_vertical,
         "door_pull_vertical":   door_pull_vertical,
+        "drawer_pull_from_top_mm": drawer_from_top,
+        "door_pull_from_top_mm":   door_from_top,
+        # A bare (x, z) is not a drillable instruction. Every per-slot
+        # "drill" block below is stated against THIS datum, and quotes each
+        # hole from both edges on each axis.
+        "drill_datum":          FACE_DRILL_DATUM,
         "drawer_slots":         drawer_slots,
         "door_slots":           door_slots,
         "cabinet_issues":       _issues_to_dicts(cabinet_issues),
@@ -6659,6 +6865,70 @@ async def _tool_generate_bench_card(args: dict) -> list[types.TextContent]:
     })
 
 
+async def _tool_generate_hardware_install_card(args: dict) -> list[types.TextContent]:
+    from .install_card import generate_install_card
+
+    project = _project_from_args(args)
+    name = _safe_stem(args.get("name", "install_card"),
+                      kind="install card name")
+
+    cabinet_names = args.get("cabinet_names") or []
+    if not cabinet_names:
+        raise ValueError("cabinet_names is required.")
+
+    paper = str(args.get("paper", "letter")).lower()
+    if paper not in ("letter", "a4"):
+        raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
+
+    _ft = args.get("furniture_top")
+    try:
+        result = generate_install_card(
+            project, list(cabinet_names),
+            drawer_pull=args.get("drawer_pull"),
+            door_pull=args.get("door_pull"),
+            vertical=str(args.get("vertical", "center")),
+            from_top_mm=args.get("from_top_mm"),
+            face_gap=args.get("face_gap_mm"),
+            furniture_top=None if _ft is None else bool(_ft),
+            face_top_style=args.get("face_top_style"),
+            face_bottom_style=args.get("face_bottom_style"),
+            paper=paper,
+            title=str(args.get("title", "Hardware Installation")),
+        )
+    except ImportError:
+        return _err("PDF export requires reportlab (lite mode) — "
+                    "install with: uv pip install reportlab")
+
+    out_dir = data_dir() / "install_cards" / project.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / f"{name}_install_card.pdf"
+    p.write_bytes(result.pdf_bytes)
+
+    return _ok({
+        "project": project.name,
+        "cabinets": list(cabinet_names),
+        "groups": [{"cabinets": list(names), "faces": len(rows)}
+                   for names, rows in result.cabinet_groups],
+        "faces": [{
+            "cabinet": r.cabinet,
+            "label": r.plan.label,
+            "face_width_mm": r.plan.face_width_mm,
+            "face_height_mm": r.plan.face_height_mm,
+            "pull_key": r.plan.pull_key,
+            "holes": [{
+                "x_from_left_mm":   round(h.x_from_left_mm, 3),
+                "x_from_right_mm":  round(h.x_from_right_mm, 3),
+                "z_from_bottom_mm": round(h.z_from_bottom_mm, 3),
+                "z_from_top_mm":    round(h.z_from_top_mm, 3),
+                "diameter_mm":      round(h.diameter_mm, 3),
+            } for h in r.plan.holes],
+        } for r in result.rows],
+        "drill_datum": FACE_DRILL_DATUM,
+        "warnings": list(result.warnings),
+        "file": str(p),
+    })
+
+
 async def _tool_visualize_project(args: dict) -> list[types.TextContent]:
     import cadquery as cq  # raises in lite mode; call_tool wraps into an error
 
@@ -7022,6 +7292,7 @@ TOOL_DISPATCH: dict[str, Any] = {
     "generate_project_cutlist":      _tool_generate_project_cutlist,
     "generate_assembly_instructions": _tool_generate_assembly_instructions,
     "generate_bench_card":           _tool_generate_bench_card,
+    "generate_hardware_install_card": _tool_generate_hardware_install_card,
     "visualize_project":             _tool_visualize_project,
 }
 

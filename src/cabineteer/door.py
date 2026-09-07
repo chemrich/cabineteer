@@ -92,9 +92,13 @@ class DoorConfig:
     # narrower than 600 mm (the usual case for cabinet doors) get one pull, and
     # most doors use the ``"center"`` vertical policy.  Tall dresser doors may
     # look better with ``"upper_third"`` so the pull is within arm's reach.
+    # ``pull_from_top_mm`` is the fixed distance down from the leaf's top
+    # edge used by ``pull_vertical="from_top"`` only; ``None`` means
+    # :data:`pulls.STANDARD_FROM_TOP_MM`.
     pull_key: Optional[str] = None
     pull_count: int = 0
     pull_vertical: VerticalPolicy = "center"
+    pull_from_top_mm: Optional[float] = None
     hinge_side: HingeSide = "left"
     pull_inset_mm: float = 50.0  # gap from latch edge to near end of pull body
 
@@ -183,6 +187,7 @@ class DoorConfig:
             pull,
             self.pull_key,
             vertical=self.pull_vertical,
+            from_top_mm=self.pull_from_top_mm,
             x_override_mm=cx,
         )
 

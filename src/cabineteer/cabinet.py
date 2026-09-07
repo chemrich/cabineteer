@@ -1850,6 +1850,39 @@ def assert_face_heights_close(
                 "reuse a remembered number.")
 
 
+def resolve_face_styles(
+    cfg0: "CabinetConfig",
+    *,
+    furniture_top: Optional[bool] = None,
+    face_top_style: Optional[str] = None,
+    face_bottom_style: Optional[str] = None,
+) -> tuple[str, str]:
+    """Resolve the effective ``(face_top_style, face_bottom_style)`` pair.
+
+    The precedence is: an explicit style argument on THIS call > the
+    deprecated ``furniture_top`` boolean alias > ``cfg0``'s own stored
+    fields — the same order ``build_cabinet_config`` applies, resolved per
+    axis so a call may pin one end and inherit the other.
+
+    Extracted from :func:`face_layout` so a document that has to REPORT the
+    assumptions it drew under does not have to re-implement the precedence
+    to name them. A second copy of this three-way choice is exactly the
+    drift channel that let one bench card mix a "with cap" top height with
+    a "no cap" bottom height and read clean.
+    """
+    if face_top_style is None or face_bottom_style is None:
+        _legacy_top, _legacy_bottom = (
+            furniture_top_to_styles(furniture_top)
+            if furniture_top is not None else (None, None))
+        if face_top_style is None:
+            face_top_style = (_legacy_top if _legacy_top is not None
+                              else cfg0.face_top_style)
+        if face_bottom_style is None:
+            face_bottom_style = (_legacy_bottom if _legacy_bottom is not None
+                                 else cfg0.face_bottom_style)
+    return face_top_style, face_bottom_style
+
+
 def face_layout(
     bay_configs: "list[CabinetConfig]",
     *,
@@ -1904,14 +1937,9 @@ def face_layout(
     n_bays = len(bay_configs)
     cfg0 = bay_configs[0]
 
-    if face_top_style is None or face_bottom_style is None:
-        _legacy_top, _legacy_bottom = (
-            furniture_top_to_styles(furniture_top)
-            if furniture_top is not None else (None, None))
-        if face_top_style is None:
-            face_top_style = _legacy_top if _legacy_top is not None else cfg0.face_top_style
-        if face_bottom_style is None:
-            face_bottom_style = _legacy_bottom if _legacy_bottom is not None else cfg0.face_bottom_style
+    face_top_style, face_bottom_style = resolve_face_styles(
+        cfg0, furniture_top=furniture_top,
+        face_top_style=face_top_style, face_bottom_style=face_bottom_style)
     has_transition = _door_transition_exists(bay_configs)
 
     # Bay X offsets — adjacent bays share a divider (same rule as the 3D).
