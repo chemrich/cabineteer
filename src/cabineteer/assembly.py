@@ -176,6 +176,9 @@ class DrawerBoxPlan:
     box_inside_width: float = 0.0
     #: Which box face the slide's side clearance is quoted to.
     clearance_reference: str = "outside"
+    #: Rear-panel machining required by this box's runner (notches + angled
+    #: hook bores + template), or ``None`` when the runner imposes none.
+    back_machining: Optional[object] = None
 
 
 @dataclass
@@ -897,6 +900,7 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
                 box_depth=round(d.box_depth, 1),
                 box_inside_width=round(d.box_inside_width, 1),
                 clearance_reference=d.slide.clearance_reference.value,
+                back_machining=d.slide.back_machining,
                 slide_key=d.slide_key,
                 slide_length=round(d.box_depth, 1),
                 opening_width=round(col_width, 1),
@@ -1041,6 +1045,90 @@ def _groove_step(bottoms: list, depths: list, insets: list) -> AssemblyStep:
         ))
 
 
+def _back_machining_step(boxes: list) -> Optional[AssemblyStep]:
+    """Rear drawer-back preparation step (notches + angled hook bores).
+
+    Emitted only when at least one box in the run uses a runner that specifies
+    ``back_machining``. Reduces over the whole run (sorted distinct specs,
+    never ``boxes[0]``) so mixed-slide runs stay accurate and order-invariant.
+    """
+    from .hardware import get_slide
+
+    machined = [b for b in boxes if b.back_machining is not None]
+    if not machined:
+        return None
+
+    specs = sorted(
+        {b.back_machining for b in machined},
+        key=lambda m: (m.notch_min_width_mm, m.notch_height_mm,
+                       m.hook_bore_diameter_mm, m.hook_bore_depth_mm,
+                       m.template_part),
+    )
+    all_machined = len(machined) == len(boxes)
+
+    def _slide_label(key: str) -> str:
+        try:
+            return get_slide(key).name
+        except Exception:
+            return key
+
+    slide_names = sorted({_slide_label(b.slide_key) for b in machined})
+    scope = ("Every drawer back in this run" if all_machined else
+             f"The {len(machined)} of {len(boxes)} drawer backs running on "
+             f"{_and_list(slide_names)}")
+
+    clauses = []
+    checklist_items = []
+    for bm in specs:
+        tmpl = (f" using Blum template {bm.template_part}"
+                if bm.template_part else "")
+        clauses.append(
+            f"two rear bottom notches ≥ {bm.notch_min_width_mm:g} mm wide × "
+            f"{bm.notch_height_mm:g} mm tall (one at each bottom end) and "
+            f"two Ø {bm.hook_bore_diameter_mm:g} × {bm.hook_bore_depth_mm:g} mm "
+            f"angled hook bores{tmpl}"
+        )
+        checklist_items.append(
+            f"Cut two rear bottom notches on the back panel, one at each "
+            f"bottom end: ≥ {bm.notch_min_width_mm:g} mm wide × "
+            f"{bm.notch_height_mm:g} mm tall (matching the bottom recess so "
+            f"the runner body clears the back)."
+        )
+        if bm.template_part:
+            checklist_items.append(
+                f"Locate and bore the two Ø {bm.hook_bore_diameter_mm:g} × "
+                f"{bm.hook_bore_depth_mm:g} mm angled hook bores in the rear "
+                f"face of the drawer back using Blum template "
+                f"{bm.template_part}."
+            )
+        else:
+            checklist_items.append(
+                f"Locate and bore the two Ø {bm.hook_bore_diameter_mm:g} × "
+                f"{bm.hook_bore_depth_mm:g} mm angled hook bores in the rear "
+                f"face of the drawer back."
+            )
+
+    if not all_machined:
+        checklist_items.insert(
+            0,
+            f"Separate the {len(machined)} drawer backs for "
+            f"{_and_list(slide_names)} — the other boxes in this run do not "
+            "take rear notches or hook bores.",
+        )
+
+    checklist_items.append(
+        "Test-seat a runner's rear hook into the bores and check the runner "
+        "clears both notches before moving on to mounting."
+    )
+
+    return AssemblyStep(
+        "Machine the drawer backs for the runners",
+        f"{scope} requires rear preparation before the runners go on: "
+        + "; ".join(clauses) + ".",
+        checklist=tuple(checklist_items),
+    )
+
+
 def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
     """Bench sequence for the drawer boxes.
 
@@ -1174,6 +1262,11 @@ def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
                 "Wipe the squeeze-out inside the box now — you will not get "
                 "a chisel into those corners cleanly once it cures.",
             )),
+    ]
+    back_step = _back_machining_step(boxes)
+    if back_step is not None:
+        steps.append(back_step)
+    steps.append(
         AssemblyStep(
             "Fit the slides",
             f"{_slide_name(boxes)} Mount to the box and the carcass only "
@@ -1193,7 +1286,7 @@ def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
                 "go on. Adjust for bind now, while the box is still empty "
                 "and light.",
             )),
-    ]
+    )
     return steps
 
 

@@ -402,6 +402,29 @@ def extract_bom_parametric(parts: list[PartInfo]) -> list[CutlistPanel]:
     ]
 
 
+def drawer_back_machining_note(slide) -> str:
+    """Cutlist note clause describing rear drawer-back machining for ``slide``.
+
+    Takes the ``DrawerSlideSpec`` (or ``DrawerConfig`` whose ``.slide`` it
+    reads) that actually produced the box — never hardcoded config constants
+    (P4). Returns ``""`` when the runner requires no back machining (side-mount
+    slides or unsourced undermounts).
+    """
+    spec = getattr(slide, "slide", slide)
+    bm = getattr(spec, "back_machining", None)
+    if bm is None:
+        return ""
+    template = (f" using Blum template {bm.template_part}"
+                if bm.template_part else "")
+    return (
+        f"machine drawer back for {spec.name}: "
+        f"2 rear bottom notches ≥ {bm.notch_min_width_mm:g} × "
+        f"{bm.notch_height_mm:g} mm (one at each bottom end) + "
+        f"2 angled hook bores Ø {bm.hook_bore_diameter_mm:g} × "
+        f"{bm.hook_bore_depth_mm:g} mm{template}"
+    )
+
+
 def consolidate_bom(panels: list[CutlistPanel]) -> list[CutlistPanel]:
     """Merge identical panels into single entries with quantity > 1."""
     consolidated: dict[tuple, CutlistPanel] = {}

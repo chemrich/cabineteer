@@ -87,6 +87,7 @@ from .cutlist import (
     CutlistPanel,
     SheetStock,
     consolidate_bom,
+    drawer_back_machining_note,
     generate_sheet_layout_html,
     generate_sheet_layout_pdf,
     hardware_bom_for_cabinet_config,
@@ -4431,6 +4432,10 @@ def _raw_panels_for_cabinet(
                            if jspec.engagement_x else " — butts between the sides")
                         + f" ({width_basis})")
 
+                back_machining_clause = drawer_back_machining_note(_sl)
+                back_note = (f"{fb_note}; {back_machining_clause}"
+                             if back_machining_clause else fb_note)
+
                 raw_box += [
                     CutlistPanel(name="drawer_box_side", length=side_len,
                                  width=bh, thickness=bt, quantity=2,
@@ -4443,7 +4448,7 @@ def _raw_panels_for_cabinet(
                     CutlistPanel(name="drawer_box_back", length=fb_len,
                                  width=bh, thickness=bt, quantity=1,
                                  grain_direction="", material=box_material,
-                                 notes=fb_note),
+                                 notes=back_note),
                 ]
                 bottom_label = {6: "1/4 in", 9: "3/8 in", 12: "1/2 in"}.get(
                     int(round(dcfg.bottom_thickness)),

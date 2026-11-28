@@ -125,6 +125,42 @@ BLUM_UNDERMOUNT_WIDTH_DEDUCTION: dict[float, float] = {
 
 
 @dataclass(frozen=True)
+class DrawerBackMachining:
+    """Rear-panel machining required by an undermount drawer runner.
+
+    An interface specification, not a design preference — the same class of
+    fact as ``DrawerSlideSpec.bottom_recess``. An undermount runner sits under
+    the box and hooks into the drawer back; without the rear bottom notches
+    the runner body cannot clear the back panel, and without the angled hook
+    bores the runner's rear locking hooks have nothing to engage.
+
+    Source (Blum undermount family): Blum "TANDEM plus BLUMOTION 563H/563
+    Installation Instructions", INST-TDM563H-563 05.16, page 2 ("Drawer back
+    preparation").
+    """
+    notch_min_width_mm: float       # minimum width of each rear bottom notch (≥ 35 mm)
+    notch_height_mm: float          # height of each rear bottom notch (13 mm = bottom_recess)
+    hook_bore_diameter_mm: float    # diameter of each angled rear hook bore (Ø 6 mm)
+    hook_bore_depth_mm: float       # depth of each angled rear hook bore (10 mm)
+    template_part: str = ""         # locating boring template SKU (e.g. "T65.1600.01")
+
+
+#: Blum's published drawer-back preparation for the TANDEM / MOVENTO undermount
+#: family: two rear bottom notches (≥ 35 mm wide × 13 mm tall, one at each
+#: bottom end) and two Ø 6 × 10 mm angled hook bores located with Blum boring
+#: template T65.1600.01.
+#: Source: Blum "TANDEM plus BLUMOTION 563H/563 Installation Instructions",
+#: INST-TDM563H-563 05.16, page 2 ("Drawer back preparation").
+BLUM_UNDERMOUNT_BACK_MACHINING = DrawerBackMachining(
+    notch_min_width_mm=35.0,
+    notch_height_mm=13.0,
+    hook_bore_diameter_mm=6.0,
+    hook_bore_depth_mm=10.0,
+    template_part="T65.1600.01",
+)
+
+
+@dataclass(frozen=True)
 class DrawerSlideSpec:
     """Specifications for a drawer slide system.
 
@@ -203,6 +239,13 @@ class DrawerSlideSpec:
     #: a wrong number here is a groove, and a groove floor can be lowered
     #: but never raised.
     bottom_recess: Optional[float] = None
+
+    #: Drawer-back rear machining required by this runner (rear bottom notches
+    #: + angled hook bores + locating template), or ``None`` when the runner
+    #: imposes none (side-mount slides) or when the figures are unsourced in
+    #: this repo (Salice — say so rather than guessing).
+    #: Follows the same interface-dimension rule as ``bottom_recess``.
+    back_machining: Optional[DrawerBackMachining] = None
 
     #: Which drawer-box face the three side-clearance numbers above are
     #: measured to.  ``None`` (the default) resolves from ``mount_location``
@@ -561,6 +604,11 @@ BLUM_TANDEM_550H = DrawerSlideSpec(
     #: INST-TDM563H-563 05.16, page 2. Confirmed at the bench by Charlie
     #: 2026-08-29: dadoed at 13, drawers run.
     bottom_recess=13.0,
+    #: Two rear bottom notches (≥ 35 × 13 mm, one at each bottom end) and two
+    #: Ø 6 × 10 mm angled hook bores located with Blum template T65.1600.01.
+    #: Source: Blum "TANDEM plus BLUMOTION 563H/563 Installation Instructions",
+    #: INST-TDM563H-563 05.16, page 2 ("Drawer back preparation").
+    back_machining=BLUM_UNDERMOUNT_BACK_MACHINING,
     available_lengths=(270, 300, 350, 400, 450, 500, 550, 600),
     max_load_kg=30,
     min_drawer_height=68,
@@ -602,6 +650,7 @@ BLUM_TANDEM_PLUS_563H = DrawerSlideSpec(
     min_top_clearance=6.0,          # ¼" — slightly tighter than 550H
     min_bottom_clearance=14.0,      # 9/16"
     bottom_recess=13.0,   # see BLUM_TANDEM_550H
+    back_machining=BLUM_UNDERMOUNT_BACK_MACHINING,   # see BLUM_TANDEM_550H
     available_lengths=(229, 305, 381, 457, 533),  # 9", 12", 15", 18", 21"
     max_load_kg=41,                 # 90 lb (Woodworker Express listing)
     min_drawer_height=68,
@@ -642,6 +691,7 @@ BLUM_TANDEM_PLUS_563F = DrawerSlideSpec(
     min_top_clearance=6.0,
     min_bottom_clearance=14.0,
     bottom_recess=13.0,   # see BLUM_TANDEM_550H
+    back_machining=BLUM_UNDERMOUNT_BACK_MACHINING,   # see BLUM_TANDEM_550H
     available_lengths=(229, 305, 381, 457, 533),
     max_load_kg=41,
     min_drawer_height=68,
@@ -681,6 +731,7 @@ BLUM_MOVENTO_760H = DrawerSlideSpec(
     min_top_clearance=3.0,
     min_bottom_clearance=15.0,      # Movento body is slightly taller than Tandem
     bottom_recess=13.0,   # see BLUM_TANDEM_550H
+    back_machining=BLUM_UNDERMOUNT_BACK_MACHINING,   # see BLUM_TANDEM_550H
     available_lengths=(250, 270, 300, 350, 400, 450, 500, 550, 600),
     max_load_kg=40,
     min_drawer_height=68,
@@ -722,6 +773,7 @@ BLUM_MOVENTO_769 = DrawerSlideSpec(
     min_top_clearance=3.0,
     min_bottom_clearance=15.0,
     bottom_recess=13.0,   # see BLUM_TANDEM_550H
+    back_machining=BLUM_UNDERMOUNT_BACK_MACHINING,   # see BLUM_TANDEM_550H
     available_lengths=(457, 533, 610, 686, 762),  # 18"–30"
     max_load_kg=70,  # dynamic rating; 77 kg is the static figure
     min_drawer_height=68,

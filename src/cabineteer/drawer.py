@@ -577,10 +577,12 @@ def build_drawer(
         material_thickness=cfg.front_back_thickness,
         grain_direction="width",
     ))
+    from .cutlist import drawer_back_machining_note
     parts.append(PartInfo(
         name="drawer_back", shape=back,
         material_thickness=cfg.front_back_thickness,
         grain_direction="width",
+        notes=drawer_back_machining_note(cfg.slide),
     ))
     parts.append(PartInfo(
         name="drawer_bottom", shape=bottom,
