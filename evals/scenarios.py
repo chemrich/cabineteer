@@ -9196,19 +9196,19 @@ SCENARIOS.append(Scenario(
                     "width": 800, "height": 700, "depth": 457,
                     "columns": [
                         {"width_mm": 373,
-                         "drawer_config": [[664, "door"]],
+                         "drawer_config": [[664, "open"]],
                          "fixed_shelf_positions": [320]},
                         {"width_mm": 373,
-                         "drawer_config": [[664, "door"]]},
+                         "drawer_config": [[664, "open"]]},
                     ]}},
                 {"name": "right", "config": {
                     "width": 800, "height": 700, "depth": 457,
                     "columns": [
                         {"width_mm": 373,
-                         "drawer_config": [[664, "door"]],
+                         "drawer_config": [[664, "open"]],
                          "fixed_shelf_positions": [320]},
                         {"width_mm": 373,
-                         "drawer_config": [[664, "door"]]},
+                         "drawer_config": [[664, "open"]]},
                     ]}},
             ]},
             label="save a two-cabinet tenon project",

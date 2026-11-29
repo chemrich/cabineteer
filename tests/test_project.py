@@ -431,7 +431,12 @@ class TestGenerateProjectCutlistTool:
 
         payload = _sample_payload(name="mixed_t")
         payload["cabinets"][1]["config"]["side_thickness"] = 12
-        out = _run(_tool_generate_project_cutlist({"project": payload}))
+        # Deliberately exercises 12 mm sides on a floating-tenon/hinge cabinet
+        # (15 mm mortise & 11.5 mm hinge pilot blow through 12 mm stock).
+        out = _run(_tool_generate_project_cutlist({
+            "project": payload,
+            "acknowledge": ["bore_blow_through"],
+        }))
         data = json.loads(out[0].text)
 
         # Both carcass thicknesses appear as separate sheet-goods groups.
@@ -491,7 +496,12 @@ class TestGenerateProjectCutlistTool:
                 ],
             }}],
         }
-        out = _run(_tool_generate_project_cutlist({"project": payload}))
+        # Synthetic fixture pairs default full-overlay door with adjacent drawer
+        # on an 18 mm divider; acknowledge the overlap to test shelf projection.
+        out = _run(_tool_generate_project_cutlist({
+            "project": payload,
+            "acknowledge": ["panel_overlap"],
+        }))
         data = json.loads(out[0].text)
         shelves = [p for p in data["panels_summary"] if p["name"].startswith("shelf")]
         assert sum(p["qty"] for p in shelves) == 2, shelves
@@ -580,7 +590,12 @@ class TestPerOpeningDetailInProjectCutlist:
                 ]},
                 {"width_mm": 576, "openings": [[706, "door"]]},
             ]}}]}
-        out = _run(_tool_generate_project_cutlist({"project": payload}))
+        # Synthetic fixture pairs full-overlay door_pair + door across an 18 mm
+        # divider; acknowledge overlap/opposing hinge plates to test BOM overrides.
+        out = _run(_tool_generate_project_cutlist({
+            "project": payload,
+            "acknowledge": ["panel_overlap", "feature_collision"],
+        }))
         data = json.loads(out[0].text)
         pull_models = {h["model_number"] for h in data["hardware_bom"]
                        if h["category"] == "pull"}
