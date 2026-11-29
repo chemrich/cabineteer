@@ -1612,6 +1612,18 @@ async def list_tools() -> list[types.Tool]:
                             "creating directories or writing any files to disk."
                         ),
                     },
+                    "acknowledge": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": (
+                            "Dry-fit error codes to explicitly acknowledge and override "
+                            "(e.g. ['panel_overlap']). When all blocking error codes are "
+                            "acknowledged, cutlist generation proceeds and stamps an "
+                            "ACKNOWLEDGED DRY-FIT OVERRIDES warning banner onto generated "
+                            "HTML and PDF cutlists."
+                        ),
+                    },
                 },
                 "required": ["width", "height", "depth"],
             },
@@ -3328,6 +3340,18 @@ async def list_tools() -> list[types.Tool]:
                     "format":       {"type": "string", "enum": ["json", "csv", "both"], "default": "both"},
                     "optimizer":    {"type": "string", "enum": ["auto", "opcut", "rectpack", "strip", "rips_first"], "default": "auto"},
                     "paper":        {"type": "string", "enum": ["letter", "a4"], "default": "letter", "description": "PDF paper size — US Letter by default; 'a4' for A4."},
+                    "acknowledge": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": (
+                            "Dry-fit error codes to explicitly acknowledge and override "
+                            "(e.g. ['panel_overlap']). When all blocking error codes are "
+                            "acknowledged, cutlist generation proceeds and stamps an "
+                            "ACKNOWLEDGED DRY-FIT OVERRIDES warning banner onto generated "
+                            "HTML and PDF cutlists."
+                        ),
+                    },
                 },
             },
         ),
@@ -4781,19 +4805,48 @@ def _compile_and_project_cabinet(
     return assembled, _project_cutlist_from_ir(cfg, assembled, columns_raw)
 
 
-def _run_dry_fit_shadow(
-    assembled_entries: list[tuple[str, str, AssembledCabinet]],
-) -> dict[str, Any]:
-    """Run ``verify_assembly`` in shadow mode over compiled cabinets.
+def _parse_acknowledge(raw) -> list[str]:
+    """Validate optional ``acknowledge`` list of dry-fit error code strings."""
+    if raw is None:
+        return []
+    if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            "acknowledge must be a list of dry-fit error code strings, "
+            f"got {type(raw).__name__}."
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"acknowledge entries must be non-empty strings, got {item!r}."
+            )
+        code = item.strip()
+        if code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
 
-    Each entry is ``(project_name, cabinet_name, assembled)``. Returns a
-    structured summary dict without blocking cutlist generation (PR 2b).
+
+def _run_dry_fit(
+    assembled_entries: list[tuple[str, str, AssembledCabinet]],
+    *,
+    dry_run: bool = False,
+    acknowledge: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run ``verify_assembly`` over compiled cabinets and evaluate the print gate.
+
+    Each entry is ``(project_name, cabinet_name, assembled)``. When
+    ``dry_run`` is True, returns ``mode="dry_run"`` and ``blocked=False``
+    (never blocks). Otherwise returns ``mode="enforced"`` and blocks if any
+    ``error``-severity issue code is not covered by ``acknowledge``.
     """
     issues_out: list[dict[str, Any]] = []
     caveats: list[str] = []
     seen_caveats: set[str] = set()
     error_count = 0
     warning_count = 0
+    error_codes: set[str] = set()
 
     for project_name, cabinet_name, assembled in assembled_entries:
         for cav in assembled.caveats:
@@ -4803,6 +4856,7 @@ def _run_dry_fit_shadow(
         for issue in verify_assembly(assembled):
             if issue.severity == "error":
                 error_count += 1
+                error_codes.add(issue.code)
             else:
                 warning_count += 1
             issues_out.append({
@@ -4818,11 +4872,19 @@ def _run_dry_fit_shadow(
                 "unsourced": issue.unsourced,
             })
 
+    ack_set = set(acknowledge or [])
+    ack_applied = error_codes & ack_set
+    unacked = error_codes - ack_set
+    blocked = (not dry_run) and bool(unacked)
+
     return {
-        "mode": "shadow",
+        "mode": "dry_run" if dry_run else "enforced",
         "passed": error_count == 0,
+        "blocked": blocked,
         "error_count": error_count,
         "warning_count": warning_count,
+        "acknowledged": sorted(ack_applied),
+        "unacknowledged_error_codes": sorted(unacked),
         "issues": issues_out,
         "caveats": caveats,
     }
@@ -4929,6 +4991,7 @@ def _cutlist_pipeline(
     band_panels: list | None = None,
     paper: str = "letter",
     dry_run: bool = False,
+    dry_fit_overrides: list[str] | None = None,
 ) -> dict[str, Any]:
     """Shared post-panel cutlist pipeline: per-thickness sheet optimisation,
     sheet-goods pricing, file output (CSV/JSON/hardware BOM/layout HTML/PDF),
@@ -5137,6 +5200,7 @@ def _cutlist_pipeline(
             html = generate_sheet_layout_html(
                 layout_groups, cabinet_name=name, kerf=kerf,
                 hardware_lines=hw_lines or None,
+                dry_fit_overrides=dry_fit_overrides,
             )
             layout_path = out_dir / f"{name}_layout.html"
             layout_path.write_text(html, encoding="utf-8")
@@ -5146,6 +5210,7 @@ def _cutlist_pipeline(
                 pdf_bytes = generate_sheet_layout_pdf(
                     layout_groups, cabinet_name=name, kerf=kerf,
                     hardware_lines=hw_lines or None, paper=paper,
+                    dry_fit_overrides=dry_fit_overrides,
                 )
                 pdf_path = out_dir / f"{name}_layout.pdf"
                 pdf_path.write_bytes(pdf_bytes)
@@ -5168,7 +5233,8 @@ def _cutlist_pipeline(
                 p_path = out_dir / f"{name}_parts.pdf"
                 p_path.write_bytes(generate_parts_list_pdf(
                     all_parts, cabinet_name=name, paper=paper,
-                    source_letters=letters or None))
+                    source_letters=letters or None,
+                    dry_fit_overrides=dry_fit_overrides))
                 files["parts_pdf"] = str(p_path)
                 if letters:
                     for src, letter in letters.items():
@@ -5180,7 +5246,8 @@ def _cutlist_pipeline(
                             sub, cabinet_name=src, paper=paper,
                             subtitle=(f"Project {letter} in batch {name} — "
                                       "part IDs match the batch sheet "
-                                      "layouts.")))
+                                      "layouts."),
+                            dry_fit_overrides=dry_fit_overrides))
                         files[f"parts_pdf_{src}"] = str(p_path)
             except ImportError:
                 pipeline_notes.append(
@@ -5328,6 +5395,7 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
     if paper not in ("letter", "a4"):
         raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
     dry_run      = bool(args.pop("dry_run", False))
+    acknowledge  = _parse_acknowledge(args.pop("acknowledge", None))
     name         = _safe_stem(args.pop("name", "cabinet"), kind="cutlist name")
     columns_raw  = args.pop("columns", None)
 
@@ -5336,6 +5404,24 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
     assembled, (raw_carcass, raw_6mm, raw_box, raw_false_fronts) = (
         _compile_and_project_cabinet(cfg, columns_raw)
     )
+
+    dry_fit = _run_dry_fit(
+        [("", name, assembled)],
+        dry_run=dry_run,
+        acknowledge=acknowledge,
+    )
+    if dry_fit["blocked"]:
+        codes = dry_fit["unacknowledged_error_codes"]
+        return _ok({
+            "blocked": True,
+            "error": (
+                f"Dry-fit check blocked cutlist generation "
+                f"(unacknowledged error codes: {', '.join(codes)}). "
+                f"Fix the geometry or pass acknowledge={codes!r} to override."
+            ),
+            "files": {},
+            "dry_fit": dry_fit,
+        })
 
     # Consolidate each material group
     carcass_panels  = consolidate_bom(raw_carcass)
@@ -5361,8 +5447,10 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
         band_cfg=cfg,
         paper=paper,
         dry_run=dry_run,
+        dry_fit_overrides=dry_fit["acknowledged"] or None,
     )
-    result["dry_fit"] = _run_dry_fit_shadow([("", name, assembled)])
+    result["blocked"] = False
+    result["dry_fit"] = dry_fit
     return _ok(result)
 
 
@@ -6571,6 +6659,7 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
     ))  # de-dupe, order-preserving — a repeated name would double-count panels
     raw_output_name = args.get("output_name")
     dry_run = bool(args.get("dry_run", False))
+    acknowledge = _parse_acknowledge(args.get("acknowledge"))
     result_notes: list[str] = []
     if batch_names:
         from .project import load_project, project_path
@@ -6710,6 +6799,31 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
                 panel.source = project.name
             raw_false.append(panel)
 
+    dry_fit = _run_dry_fit(
+        assembled_entries,
+        dry_run=dry_run,
+        acknowledge=acknowledge,
+    )
+    if dry_fit["blocked"]:
+        codes = dry_fit["unacknowledged_error_codes"]
+        blocked_result: dict[str, Any] = {
+            "project": project_label,
+            **({"output_name": out_name} if raw_output_name is not None else {}),
+            "cabinet_count": total_cabinets,
+            "per_cabinet": per_cabinet_summary,
+            "blocked": True,
+            "error": (
+                f"Dry-fit check blocked cutlist generation "
+                f"(unacknowledged error codes: {', '.join(codes)}). "
+                f"Fix the geometry or pass acknowledge={codes!r} to override."
+            ),
+            "files": {},
+            "dry_fit": dry_fit,
+        }
+        if batch_names:
+            blocked_result = {"projects": [p.name for p in projects], **blocked_result}
+        return _ok(blocked_result)
+
     # Consolidate identical panels across all cabinets — this is the merge
     # behavior the user picked. Six matching sides across three cabinets
     # become one row with quantity=6.
@@ -6734,6 +6848,7 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
         band_panels=band_doc_panels if band_doc_cfg is not None else None,
         paper=paper,
         dry_run=dry_run,
+        dry_fit_overrides=dry_fit["acknowledged"] or None,
     )
     result = {
         "project": project_label,
@@ -6741,7 +6856,8 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
         "cabinet_count": total_cabinets,
         "per_cabinet": per_cabinet_summary,
         **result,
-        "dry_fit": _run_dry_fit_shadow(assembled_entries),
+        "blocked": False,
+        "dry_fit": dry_fit,
     }
     if batch_names:
         result = {"projects": [p.name for p in projects], **result}

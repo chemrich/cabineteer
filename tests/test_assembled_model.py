@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -1015,14 +1016,39 @@ def test_cutlist_projection_contracts_preserved():
         _raw_panels_for_cabinet(cfg_tiny_door, None)
 
 
-# ─── PR 2b: Shadow-Mode Dry-Fit on Cutlist Tools ──────────────────────────────
+# ─── PR 2b / 2c: Dry-Fit Print Gate & Acknowledge Overrides ────────────────────
 
 
-_DRY_FIT_KEYS = {"mode", "passed", "error_count", "warning_count", "issues", "caveats"}
+_DRY_FIT_KEYS = {
+    "mode", "passed", "blocked", "error_count", "warning_count",
+    "acknowledged", "unacknowledged_error_codes", "issues", "caveats",
+}
 _DRY_FIT_ISSUE_KEYS = {
     "severity", "code", "message", "project", "cabinet",
     "panel_ids", "feature_ids", "measured", "limit", "unsourced",
 }
+
+
+def _pdf_stream_text(pdf_bytes: bytes) -> str:
+    """Extract ASCII text from reportlab PDF streams (plain, Flate, or ASCII85+Flate)."""
+    import base64
+    import re
+    import zlib
+
+    chunks: list[str] = [pdf_bytes.decode("latin-1", errors="ignore")]
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", pdf_bytes, re.DOTALL):
+        raw = m.group(1).strip()
+        candidates = [raw]
+        try:
+            candidates.append(base64.a85decode(raw, adobe=True))
+        except Exception:
+            pass
+        for cand in candidates:
+            try:
+                chunks.append(zlib.decompress(cand).decode("latin-1", errors="ignore"))
+            except zlib.error:
+                chunks.append(cand.decode("latin-1", errors="ignore"))
+    return "\n".join(chunks)
 
 
 def _run_coro(coro):
@@ -1036,8 +1062,8 @@ def _run_coro(coro):
         loop.close()
 
 
-def test_generate_cutlist_shadow_dry_fit_clean_and_dry_run_parity(monkeypatch, tmp_path):
-    """generate_cutlist emits dry_fit in shadow mode, compiles once, and matches dry_run parity."""
+def test_generate_cutlist_dry_fit_clean_and_dry_run_parity(monkeypatch, tmp_path):
+    """generate_cutlist enforces dry_fit, compiles once, and keeps dry_run non-writing."""
     import cabineteer.server as srv
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1069,60 +1095,215 @@ def test_generate_cutlist_shadow_dry_fit_clean_and_dry_run_parity(monkeypatch, t
     res_dry = _run_coro(srv._tool_generate_cutlist({**base_args, "dry_run": True}))
     assert compile_calls == 1
     data_dry = json.loads(res_dry[0].text)
+    assert data_dry["blocked"] is False
+    assert data_dry["files"] == {}
+    assert not (tmp_path / ".cabineteer" / "cutlists").exists()
     df_dry = data_dry["dry_fit"]
     assert set(df_dry.keys()) == _DRY_FIT_KEYS
-    assert df_dry["mode"] == "shadow"
+    assert df_dry["mode"] == "dry_run"
     assert df_dry["passed"] is True
+    assert df_dry["blocked"] is False
     assert df_dry["error_count"] == 0
+    assert df_dry["acknowledged"] == []
+    assert df_dry["unacknowledged_error_codes"] == []
     assert isinstance(df_dry["warning_count"], int)
     assert isinstance(df_dry["caveats"], list)
 
     res_real = _run_coro(srv._tool_generate_cutlist({**base_args, "dry_run": False}))
     assert compile_calls == 2
     data_real = json.loads(res_real[0].text)
-    assert data_real["dry_fit"] == df_dry
-    assert data_real["files"]  # non-blocking: files still generated
+    assert data_real["blocked"] is False
+    df_real = data_real["dry_fit"]
+    assert df_real["mode"] == "enforced"
+    assert df_real["passed"] is True
+    assert df_real["blocked"] is False
+    assert df_real["issues"] == df_dry["issues"]
+    assert data_real["files"]
+    html = Path(data_real["files"]["layout"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in html
+    if "pdf" in data_real["files"]:
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in _pdf_stream_text(
+            Path(data_real["files"]["pdf"]).read_bytes()
+        )
+    if "parts_pdf" in data_real["files"]:
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in _pdf_stream_text(
+            Path(data_real["files"]["parts_pdf"]).read_bytes()
+        )
 
 
-def test_generate_cutlist_shadow_dry_fit_invalid_cabinet_non_blocking(monkeypatch, tmp_path):
-    """Invalid cabinet (inset door hitting y=0 fixed shelf) reports passed=False without blocking."""
+def test_generate_cutlist_fail_closed_gate_and_acknowledge_override(monkeypatch, tmp_path):
+    """Fail-closed gate blocks unacknowledged errors, never blocks dry_run, and stamps overrides."""
     import cabineteer.server as srv
 
     monkeypatch.setenv("HOME", str(tmp_path))
 
+    # 2-column cabinet with full-overlay door_pair + door on an 18 mm divider:
+    # triggers TWO distinct error codes (panel_overlap + feature_collision).
+    invalid_args = {
+        "name": "two_error_cab",
+        "width": 1200,
+        "height": 762,
+        "depth": 500,
+        "carcass_joinery": "floating_tenon",
+        "columns": [
+            {
+                "width_mm": 570,
+                "drawer_config": [
+                    [200, "drawer"],
+                    [506, "door_pair"],
+                ],
+            },
+            {
+                "width_mm": 576,
+                "drawer_config": [[706, "door"]],
+            },
+        ],
+        "format": "csv",
+    }
+
+    # 1. dry_run=False, no acknowledge -> blocked, zero files written.
+    res_blocked = _run_coro(srv._tool_generate_cutlist({**invalid_args, "dry_run": False}))
+    data_blocked = json.loads(res_blocked[0].text)
+    assert data_blocked["blocked"] is True
+    assert data_blocked["files"] == {}
+    assert "Dry-fit check blocked cutlist generation" in data_blocked["error"]
+    assert "acknowledge=" in data_blocked["error"]
+    assert not (tmp_path / ".cabineteer").exists()
+
+    df_blocked = data_blocked["dry_fit"]
+    assert set(df_blocked.keys()) == _DRY_FIT_KEYS
+    assert df_blocked["mode"] == "enforced"
+    assert df_blocked["passed"] is False
+    assert df_blocked["blocked"] is True
+    assert df_blocked["error_count"] >= 2
+    assert df_blocked["acknowledged"] == []
+    assert set(df_blocked["unacknowledged_error_codes"]) == {
+        "feature_collision",
+        "panel_overlap",
+    }
+    for iss in df_blocked["issues"]:
+        assert set(iss.keys()) == _DRY_FIT_ISSUE_KEYS
+        assert iss["project"] == ""
+        assert iss["cabinet"] == "two_error_cab"
+
+    # 2. dry_run=True -> NEVER blocks, returns full BOM/sheet summary, zero files written.
+    res_dry = _run_coro(srv._tool_generate_cutlist({**invalid_args, "dry_run": True}))
+    data_dry = json.loads(res_dry[0].text)
+    assert data_dry["blocked"] is False
+    assert data_dry["dry_run"] is True
+    assert data_dry["files"] == {}
+    assert "sheet_goods" in data_dry and data_dry["sheet_goods"]
+    assert "panels_summary" in data_dry and data_dry["panels_summary"]
+    assert "cost_estimate" in data_dry
+    assert not (tmp_path / ".cabineteer").exists()
+    df_dry = data_dry["dry_fit"]
+    assert df_dry["mode"] == "dry_run"
+    assert df_dry["passed"] is False
+    assert df_dry["blocked"] is False
+    assert set(df_dry["unacknowledged_error_codes"]) == {
+        "feature_collision",
+        "panel_overlap",
+    }
+
+    # 3. Partial acknowledge (missing feature_collision) -> still blocked, zero files written.
+    res_partial = _run_coro(srv._tool_generate_cutlist({
+        **invalid_args,
+        "dry_run": False,
+        "acknowledge": ["panel_overlap"],
+    }))
+    data_partial = json.loads(res_partial[0].text)
+    assert data_partial["blocked"] is True
+    assert data_partial["files"] == {}
+    assert not (tmp_path / ".cabineteer").exists()
+    df_partial = data_partial["dry_fit"]
+    assert df_partial["blocked"] is True
+    assert df_partial["acknowledged"] == ["panel_overlap"]
+    assert df_partial["unacknowledged_error_codes"] == ["feature_collision"]
+
+    # 4. Full acknowledge -> succeeds, writes files, stamps HTML & PDFs.
+    res_ack = _run_coro(srv._tool_generate_cutlist({
+        **invalid_args,
+        "dry_run": False,
+        "acknowledge": ["panel_overlap", "feature_collision"],
+    }))
+    data_ack = json.loads(res_ack[0].text)
+    assert data_ack["blocked"] is False
+    assert data_ack["files"]
+    df_ack = data_ack["dry_fit"]
+    assert df_ack["mode"] == "enforced"
+    assert df_ack["passed"] is False
+    assert df_ack["blocked"] is False
+    assert df_ack["acknowledged"] == ["feature_collision", "panel_overlap"]
+    assert df_ack["unacknowledged_error_codes"] == []
+
+    html = Path(data_ack["files"]["layout"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in html
+    assert "feature_collision" in html
+    assert "panel_overlap" in html
+
+    if "pdf" in data_ack["files"]:
+        pdf_text = _pdf_stream_text(Path(data_ack["files"]["pdf"]).read_bytes())
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in pdf_text
+        assert "feature_collision" in pdf_text
+        assert "panel_overlap" in pdf_text
+    if "parts_pdf" in data_ack["files"]:
+        parts_text = _pdf_stream_text(Path(data_ack["files"]["parts_pdf"]).read_bytes())
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in parts_text
+        assert "feature_collision" in parts_text
+        assert "panel_overlap" in parts_text
+
+
+def test_generate_cutlist_warnings_only_succeeds_without_override_banner(monkeypatch, tmp_path):
+    """Clean cabinet with warnings only (0 errors) succeeds without blocking or override banner."""
+    import cabineteer.server as srv
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 2-column cabinet with symmetric per-column shelves at the same height on
+    # an 18 mm divider produces opposing Domino mortise warnings (0 errors).
     args = {
-        "name": "inset_collision",
-        "width": 600,
+        "name": "warn_only_cab",
+        "width": 800,
         "height": 720,
         "depth": 457,
         "carcass_joinery": "floating_tenon",
-        "door_hinge": "blum_clip_top_blumotion_110_inset",
-        "openings": [[684, "door"]],
-        "fixed_shelf_positions": [350.0],
+        "columns": [
+            {
+                "width_mm": 373,
+                "drawer_config": [[684, "open"]],
+                "fixed_shelf_positions": [340.0],
+            },
+            {
+                "width_mm": 373,
+                "drawer_config": [[684, "open"]],
+                "fixed_shelf_positions": [340.0],
+            },
+        ],
         "format": "csv",
         "dry_run": False,
     }
     res = _run_coro(srv._tool_generate_cutlist(args))
     data = json.loads(res[0].text)
-    # Shadow mode: cutlist still succeeds and writes outputs.
+    assert data["blocked"] is False
     assert data["files"]
-    assert "cost_estimate" in data
-
     df = data["dry_fit"]
-    assert set(df.keys()) == _DRY_FIT_KEYS
-    assert df["mode"] == "shadow"
-    assert df["passed"] is False
-    assert df["error_count"] >= 1
-    overlap_issues = [i for i in df["issues"] if i["code"] == "panel_overlap"]
-    assert overlap_issues
-    for iss in df["issues"]:
-        assert set(iss.keys()) == _DRY_FIT_ISSUE_KEYS
-        assert iss["project"] == ""
-        assert iss["cabinet"] == "inset_collision"
+    assert df["mode"] == "enforced"
+    assert df["passed"] is True
+    assert df["blocked"] is False
+    assert df["error_count"] == 0
+    assert df["warning_count"] >= 1
+    assert df["acknowledged"] == []
+
+    html = Path(data["files"]["layout"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in html
+    if "pdf" in data["files"]:
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in _pdf_stream_text(
+            Path(data["files"]["pdf"]).read_bytes()
+        )
 
 
-def test_generate_project_cutlist_shadow_batch_tagging_and_single_compile(monkeypatch, tmp_path):
-    """Multi-project batch cutlist tags project/cabinet on dry_fit issues and compiles each cabinet once."""
+def test_generate_project_cutlist_fail_closed_batch_and_acknowledge(monkeypatch, tmp_path):
+    """Multi-project batch cutlist enforces fail-closed gate, dry_run non-blocking, and override stamps."""
     import cabineteer.server as srv
     from cabineteer.project import save_project
 
@@ -1179,6 +1360,7 @@ def test_generate_project_cutlist_shadow_batch_tagging_and_single_compile(monkey
 
     monkeypatch.setattr(srv, "compile_cabinet", _spy_compile)
 
+    # 1. dry_run=True: compiles each cabinet once, reports errors, never blocks, writes no cutlists.
     res_dry = _run_coro(srv._tool_generate_project_cutlist({
         "project_names": ["proj_clean", "proj_bad"],
         "format": "csv",
@@ -1186,10 +1368,14 @@ def test_generate_project_cutlist_shadow_batch_tagging_and_single_compile(monkey
     }))
     assert compile_calls == 3  # 1 in proj_clean + 2 in proj_bad; no double compile
     data_dry = json.loads(res_dry[0].text)
+    assert data_dry["blocked"] is False
+    assert data_dry["files"] == {}
+    assert not (tmp_path / ".cabineteer" / "cutlists").exists()
     df_dry = data_dry["dry_fit"]
     assert set(df_dry.keys()) == _DRY_FIT_KEYS
-    assert df_dry["mode"] == "shadow"
+    assert df_dry["mode"] == "dry_run"
     assert df_dry["passed"] is False
+    assert df_dry["blocked"] is False
     assert df_dry["error_count"] >= 1
     assert any("DADO_RABBET" in c for c in df_dry["caveats"])
 
@@ -1200,13 +1386,60 @@ def test_generate_project_cutlist_shadow_batch_tagging_and_single_compile(monkey
     for iss in df_dry["issues"]:
         assert set(iss.keys()) == _DRY_FIT_ISSUE_KEYS
 
-    # Non-dry-run batch mode still succeeds (non-blocking) and emits identical dry_fit.
-    res_real = _run_coro(srv._tool_generate_project_cutlist({
+    # 2. dry_run=False without acknowledge: blocked, zero cutlist files written.
+    res_blocked = _run_coro(srv._tool_generate_project_cutlist({
         "project_names": ["proj_clean", "proj_bad"],
         "format": "csv",
         "dry_run": False,
     }))
     assert compile_calls == 6
-    data_real = json.loads(res_real[0].text)
-    assert data_real["files"]
-    assert data_real["dry_fit"] == df_dry
+    data_blocked = json.loads(res_blocked[0].text)
+    assert data_blocked["blocked"] is True
+    assert data_blocked["files"] == {}
+    assert "Dry-fit check blocked cutlist generation" in data_blocked["error"]
+    assert data_blocked["dry_fit"]["blocked"] is True
+    assert data_blocked["dry_fit"]["unacknowledged_error_codes"] == ["panel_overlap"]
+    assert not (tmp_path / ".cabineteer" / "cutlists").exists()
+
+    # 3. dry_run=False with matching acknowledge: succeeds and stamps HTML & PDFs.
+    res_ack = _run_coro(srv._tool_generate_project_cutlist({
+        "project_names": ["proj_clean", "proj_bad"],
+        "format": "csv",
+        "dry_run": False,
+        "acknowledge": ["panel_overlap"],
+    }))
+    assert compile_calls == 9
+    data_ack = json.loads(res_ack[0].text)
+    assert data_ack["blocked"] is False
+    assert data_ack["files"]
+    assert data_ack["dry_fit"]["mode"] == "enforced"
+    assert data_ack["dry_fit"]["blocked"] is False
+    assert data_ack["dry_fit"]["acknowledged"] == ["panel_overlap"]
+    assert data_ack["dry_fit"]["unacknowledged_error_codes"] == []
+
+    html = Path(data_ack["files"]["layout"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in html
+    assert "panel_overlap" in html
+    if "pdf" in data_ack["files"]:
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in _pdf_stream_text(
+            Path(data_ack["files"]["pdf"]).read_bytes()
+        )
+    if "parts_pdf" in data_ack["files"]:
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in _pdf_stream_text(
+            Path(data_ack["files"]["parts_pdf"]).read_bytes()
+        )
+
+
+def test_parse_acknowledge_validation():
+    """_parse_acknowledge rejects bare strings and non-string/empty entries."""
+    import cabineteer.server as srv
+
+    assert srv._parse_acknowledge(None) == []
+    assert srv._parse_acknowledge([]) == []
+    assert srv._parse_acknowledge([" panel_overlap ", "panel_overlap"]) == ["panel_overlap"]
+    with pytest.raises(ValueError, match="list of dry-fit error code strings"):
+        srv._parse_acknowledge("panel_overlap")
+    with pytest.raises(ValueError, match="non-empty strings"):
+        srv._parse_acknowledge([""])
+    with pytest.raises(ValueError, match="non-empty strings"):
+        srv._parse_acknowledge([123])

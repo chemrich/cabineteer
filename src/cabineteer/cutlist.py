@@ -3028,6 +3028,7 @@ def generate_sheet_layout_html(
     cabinet_name: str = "cabinet",
     kerf: float = 3.2,
     hardware_lines: "list[HardwareLine] | None" = None,
+    dry_fit_overrides: "list[str] | None" = None,
 ) -> str:
     """Generate a self-contained HTML page with per-sheet SVG cut layouts.
 
@@ -3415,6 +3416,15 @@ def generate_sheet_layout_html(
         for name, col in seen.items()
     )
 
+    override_banner_html = ""
+    if dry_fit_overrides:
+        codes_str = ", ".join(str(c) for c in dry_fit_overrides)
+        override_banner_html = (
+            f'<div class="override-banner">'
+            f'<strong>ACKNOWLEDGED DRY-FIT OVERRIDES:</strong> {_esc(codes_str)}'
+            f'</div>\n'
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3424,6 +3434,10 @@ def generate_sheet_layout_html(
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{font-family:system-ui,sans-serif;background:#f0ede8;color:#222;padding:16px}}
 h1{{font-size:1.3rem;font-weight:600;margin-bottom:12px}}
+.override-banner{{
+  background:#fff3cd;border:2px solid #c0392b;color:#7b1d1d;
+  padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:.9rem;
+}}
 .tabs{{display:flex;gap:6px;margin-bottom:0;flex-wrap:wrap}}
 .tab-btn{{
   padding:7px 16px;border:1px solid #bbb;border-bottom:none;
@@ -3456,7 +3470,7 @@ h1{{font-size:1.3rem;font-weight:600;margin-bottom:12px}}
 </head>
 <body>
 <h1>{_esc(cabinet_name)} — Cut Sheet Layout</h1>
-<div class="tabs">{tabs_html}</div>
+{override_banner_html}<div class="tabs">{tabs_html}</div>
 {panes_html}
 <div class="legend">
 <h2>Panel legend</h2>
@@ -3590,12 +3604,44 @@ def _parts_table(panels: list["CutlistPanel"], content_width: float,
     return tbl
 
 
+def _pdf_dry_fit_override_banner(overrides: list[str], content_width: float):
+    """Build a reportlab warning banner stamping acknowledged dry-fit overrides.
+
+    Uses ASCII-safe, XML-escaped Paragraph text so Helvetica renders cleanly
+    without encoding errors across platforms.
+    """
+    from xml.sax.saxutils import escape as _xml_escape
+
+    styles = _getSampleStyleSheet()
+    banner_sty = _ParagraphStyle(
+        "df_override",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=9,
+        leading=12,
+        textColor=_HexColor("#7b1d1d"),
+    )
+    codes_str = ", ".join(str(c) for c in overrides)
+    text = f"ACKNOWLEDGED DRY-FIT OVERRIDES: {_xml_escape(codes_str)}"
+    tbl = _Table([[_Paragraph(text, banner_sty)]], colWidths=[content_width])
+    tbl.setStyle(_TableStyle([
+        ("BACKGROUND",    (0, 0), (-1, -1), _HexColor("#fff3cd")),
+        ("BOX",           (0, 0), (-1, -1), 1.2, _HexColor("#c0392b")),
+        ("TOPPADDING",    (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING",   (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING",  (0, 0), (-1, -1), 8),
+    ]))
+    return tbl
+
+
 def generate_parts_list_pdf(
     panels: list["CutlistPanel"],
     cabinet_name: str = "Cabinet",
     paper: str = "letter",
     subtitle: str = "",
     source_letters: dict | None = None,
+    dry_fit_overrides: "list[str] | None" = None,
 ) -> bytes:
     """Standalone portrait cut-parts document — the page taped to the saw.
 
@@ -3635,6 +3681,9 @@ def generate_parts_list_pdf(
         title=f"Cut Parts — {cabinet_name}")
     story = [_Paragraph(f"{_esc(cabinet_name)} — Cut Parts List",
                         title_sty)]
+    if dry_fit_overrides:
+        story.append(_pdf_dry_fit_override_banner(dry_fit_overrides, CW))
+        story.append(_Spacer(1, 2.5 * _rl_mm))
     if subtitle:
         story.append(_Paragraph(_esc(subtitle), norm_sty))
     story.append(_Paragraph(head, norm_sty))
@@ -3650,6 +3699,7 @@ def generate_sheet_layout_pdf(
     kerf: float = 3.2,
     hardware_lines: "list[HardwareLine] | None" = None,
     paper: str = "letter",
+    dry_fit_overrides: "list[str] | None" = None,
 ) -> bytes:
     """Generate a PDF cutlist document with sheet layouts and parts list.
 
@@ -3761,6 +3811,9 @@ def generate_sheet_layout_pdf(
 
     # ── Page 1: summary ───────────────────────────────────────────────────────
     story.append(_Paragraph(f"Cutlist — {safe_cabinet_name}", title_sty))
+    if dry_fit_overrides:
+        story.append(_pdf_dry_fit_override_banner(dry_fit_overrides, CW))
+        story.append(_Spacer(1, 2.5 * _rl_mm))
     story.append(_Paragraph(
         f"Generated {_date.today().isoformat()} · Kerf: {kerf} mm", norm_sty
     ))
