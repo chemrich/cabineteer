@@ -3401,6 +3401,12 @@ async def list_tools() -> list[types.Tool]:
                         "default": "letter",
                         "description": "PDF paper size — US Letter by default; 'a4' for A4.",
                     },
+                    "section": {
+                        "type": "string",
+                        "enum": ["all", "carcass", "drawers"],
+                        "default": "all",
+                        "description": "Which section to render: 'all' (combined), 'carcass' only, or 'drawers' (project batch drawer boxes) only.",
+                    },
                 },
             },
         ),
@@ -6886,30 +6892,32 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     paper = str(args.get("paper", "letter")).lower()
     if paper not in ("letter", "a4"):
         raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
+    section = str(args.get("section", "all")).lower()
+    if section not in ("all", "carcass", "drawers"):
+        raise ValueError(
+            f"section must be 'all', 'carcass', or 'drawers', got {section!r}.")
 
     # Part IDs must match the project's own cutlist. Mirror the single-project
     # cutlist path: raw panels per cabinet → consolidate_bom per list →
-    # assign_part_ids over the same concatenation order. (The pipeline's
-    # face-pooling appends show-face panels AFTER the carcass list, and no
-    # carcass part family (S/B/T/CD/SH/BK) occurs outside it, so carcass IDs
-    # are unaffected by pooling.)
+    # assign_part_ids over the same concatenation order.
     raw_carcass: list[CutlistPanel] = []
     raw_6mm: list[CutlistPanel] = []
     raw_box: list[CutlistPanel] = []
     raw_false: list[CutlistPanel] = []
-    per_cab: list[tuple[str, object, list[CutlistPanel]]] = []
+    per_cab: list[tuple[str, object, list[CutlistPanel], list[CutlistPanel], list[CutlistPanel]]] = []
     for cname, cfg in project.resolved():
         columns_raw = _columns_dict_from_cfg(cfg)
         c, b, x, f = _raw_panels_for_cabinet(cfg, columns_raw)
-        per_cab.append((cname, cfg, c))
+        per_cab.append((cname, cfg, c, b, x))
         raw_carcass.extend(c)
         raw_6mm.extend(b)
         raw_box.extend(x)
         raw_false.extend(f)
     carcass_panels = consolidate_bom(raw_carcass)
-    assign_part_ids(
-        carcass_panels + consolidate_bom(raw_box)
-        + consolidate_bom(raw_6mm) + consolidate_bom(raw_false))
+    box_panels = consolidate_bom(raw_box)
+    thin_panels = consolidate_bom(raw_6mm)
+    false_panels = consolidate_bom(raw_false)
+    assign_part_ids(carcass_panels + box_panels + thin_panels + false_panels)
 
     def _dims_key(pl: CutlistPanel) -> tuple:
         # Thickness + material are part of the consolidation identity —
@@ -6919,25 +6927,39 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
                 round(max(pl.length, pl.width), 1),
                 round(pl.thickness, 1), pl.material)
 
-    id_lookup = {_dims_key(pl): pl.part_id for pl in carcass_panels}
+    id_lookup = {
+        _dims_key(pl): pl.part_id
+        for pl in (carcass_panels + box_panels + thin_panels)
+    }
 
     # One plan per structurally identical cabinet design; identical cabinets
     # collapse into a single section with copies × N.
     plans = []
     by_signature: dict = {}
     skipped: list[str] = []
-    for cname, cfg, craw in per_cab:
+    for cname, cfg, craw, braw, xraw in per_cab:
         id_map: dict[str, str] = {}
         for pl in craw:
             pid = id_lookup.get(_dims_key(pl))
             if pid and pl.name not in id_map:
                 id_map[pl.name] = pid
-            # Length-qualified key so shelf families with the same panel
-            # name but different lengths (global vs column shelves) can be
-            # told apart by the assembly maps.
             lkey = f"{pl.name}@{round(pl.length, 1)}"
             if pid and lkey not in id_map:
                 id_map[lkey] = pid
+        box_pids_by_name: dict[str, set[str]] = {}
+        for pl in list(xraw) + [p for p in braw if p.name == "drawer_box_bottom"]:
+            pid = id_lookup.get(_dims_key(pl))
+            if not pid:
+                continue
+            box_pids_by_name.setdefault(pl.name, set()).add(pid)
+            dkey = (f"{pl.name}@{float(pl.length):.1f}x"
+                    f"{float(pl.width):.1f}x{float(pl.thickness):.1f}")
+            if dkey not in id_map:
+                id_map[dkey] = pid
+        for bname, pids in box_pids_by_name.items():
+            # Only populate bare fallback when unambiguous (single part ID).
+            if len(pids) == 1 and bname not in id_map:
+                id_map[bname] = next(iter(pids))
         try:
             plan = build_assembly_plan(
                 cfg, cabinet_name=cname, copies=1, id_map=id_map)
@@ -6949,6 +6971,9 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
             tuple(j.name for j in plan.joints),
             tuple((pm.panel, round(pm.draw_width, 1),
                    round(pm.draw_height, 1), pm.rows) for pm in plan.panels),
+            tuple((b.column, b.position, b.side_length, b.side_height,
+                   b.front_back_length, b.bottom_thickness, b.slide_key)
+                  for b in plan.drawer_boxes),
         )
         if sig in by_signature:
             prev = by_signature[sig]
@@ -6962,21 +6987,30 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
         return _err(
             "No floating-tenon cabinets in this project — "
             + "; ".join(skipped))
+    if section == "drawers" and not any(p.drawer_boxes for p in plans):
+        return _err("No drawer boxes in this project.")
 
+    stem_suffix = {
+        "all": "assembly",
+        "carcass": "carcass_assembly",
+        "drawers": "drawer_boxes",
+    }[section]
     out_dir = data_dir() / "assembly" / project.name
     out_dir.mkdir(parents=True, exist_ok=True)
     files: dict[str, str] = {}
     if fmt in ("html", "both"):
-        p = out_dir / f"{project.name}_assembly.html"
-        p.write_text(generate_assembly_html(plans, project.name),
-                     encoding="utf-8")
+        p = out_dir / f"{project.name}_{stem_suffix}.html"
+        p.write_text(
+            generate_assembly_html(plans, project.name, section=section),
+            encoding="utf-8")
         files["html"] = str(p)
     notes: list[str] = []
     if fmt in ("pdf", "both"):
         try:
-            p = out_dir / f"{project.name}_assembly.pdf"
+            p = out_dir / f"{project.name}_{stem_suffix}.pdf"
             p.write_bytes(
-                generate_assembly_pdf(plans, project.name, paper=paper))
+                generate_assembly_pdf(
+                    plans, project.name, paper=paper, section=section))
             files["pdf"] = str(p)
         except ImportError:
             notes.append(
@@ -6984,6 +7018,7 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
 
     result = {
         "project": project.name,
+        "section": section,
         "designs": [
             {
                 "cabinets": plan.cabinet_name,
