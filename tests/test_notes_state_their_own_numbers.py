@@ -201,6 +201,11 @@ def _matrix():
     cases.append(("tall_narrow_face",
                   _cfg(width=320, height=760,
                        drawer_config=[[724, "drawer"]]), None))
+    # Side-mount slide: no back_machining spec, so no notch/hook-bore numbers
+    # may leak into drawer-box notes or steps.
+    cases.append(("side_mount",
+                  _cfg(drawer_config=list(stack4),
+                       drawer_slide="accuride_3832"), None))
     return cases
 
 
@@ -277,6 +282,13 @@ def _box_values(cfg, columns_raw) -> set[float]:
             v = getattr(b, attr, None)
             if isinstance(v, (int, float)):
                 vals.add(round(float(v), 1))
+        bm = getattr(b, "back_machining", None)
+        if bm is not None:
+            for attr in ("notch_min_width_mm", "notch_height_mm",
+                         "hook_bore_diameter_mm", "hook_bore_depth_mm"):
+                v = getattr(bm, attr, None)
+                if isinstance(v, (int, float)):
+                    vals.add(round(float(v), 1))
     # A box step may also state how many of a thing there are.
     vals |= {float(len(boxes)),
              float(len({b.side_height for b in boxes})),
