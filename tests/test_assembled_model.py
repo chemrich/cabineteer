@@ -1013,3 +1013,200 @@ def test_cutlist_projection_contracts_preserved():
     )
     with pytest.raises(ValueError, match="door leaf for opening 0 in column 0"):
         _raw_panels_for_cabinet(cfg_tiny_door, None)
+
+
+# ─── PR 2b: Shadow-Mode Dry-Fit on Cutlist Tools ──────────────────────────────
+
+
+_DRY_FIT_KEYS = {"mode", "passed", "error_count", "warning_count", "issues", "caveats"}
+_DRY_FIT_ISSUE_KEYS = {
+    "severity", "code", "message", "project", "cabinet",
+    "panel_ids", "feature_ids", "measured", "limit", "unsourced",
+}
+
+
+def _run_coro(coro):
+    """Run an async tool coroutine without clearing the thread's default event loop."""
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def test_generate_cutlist_shadow_dry_fit_clean_and_dry_run_parity(monkeypatch, tmp_path):
+    """generate_cutlist emits dry_fit in shadow mode, compiles once, and matches dry_run parity."""
+    import cabineteer.server as srv
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    compile_calls = 0
+    real_compile = srv.compile_cabinet
+
+    def _spy_compile(cfg, columns=None, **kw):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(cfg, columns, **kw)
+
+    monkeypatch.setattr(srv, "compile_cabinet", _spy_compile)
+
+    base_args = {
+        "name": "clean_cab",
+        "width": 800,
+        "height": 720,
+        "depth": 457,
+        "carcass_joinery": "floating_tenon",
+        "drawer_joinery": "drawer_lock",
+        "drawer_corner_lip_mm": 2.0,
+        "face_top_style": "plain",
+        "face_bottom_style": "plain",
+        "openings": [[133, "drawer"], [110, "drawer"], [110, "drawer"]],
+        "format": "csv",
+    }
+
+    res_dry = _run_coro(srv._tool_generate_cutlist({**base_args, "dry_run": True}))
+    assert compile_calls == 1
+    data_dry = json.loads(res_dry[0].text)
+    df_dry = data_dry["dry_fit"]
+    assert set(df_dry.keys()) == _DRY_FIT_KEYS
+    assert df_dry["mode"] == "shadow"
+    assert df_dry["passed"] is True
+    assert df_dry["error_count"] == 0
+    assert isinstance(df_dry["warning_count"], int)
+    assert isinstance(df_dry["caveats"], list)
+
+    res_real = _run_coro(srv._tool_generate_cutlist({**base_args, "dry_run": False}))
+    assert compile_calls == 2
+    data_real = json.loads(res_real[0].text)
+    assert data_real["dry_fit"] == df_dry
+    assert data_real["files"]  # non-blocking: files still generated
+
+
+def test_generate_cutlist_shadow_dry_fit_invalid_cabinet_non_blocking(monkeypatch, tmp_path):
+    """Invalid cabinet (inset door hitting y=0 fixed shelf) reports passed=False without blocking."""
+    import cabineteer.server as srv
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    args = {
+        "name": "inset_collision",
+        "width": 600,
+        "height": 720,
+        "depth": 457,
+        "carcass_joinery": "floating_tenon",
+        "door_hinge": "blum_clip_top_blumotion_110_inset",
+        "openings": [[684, "door"]],
+        "fixed_shelf_positions": [350.0],
+        "format": "csv",
+        "dry_run": False,
+    }
+    res = _run_coro(srv._tool_generate_cutlist(args))
+    data = json.loads(res[0].text)
+    # Shadow mode: cutlist still succeeds and writes outputs.
+    assert data["files"]
+    assert "cost_estimate" in data
+
+    df = data["dry_fit"]
+    assert set(df.keys()) == _DRY_FIT_KEYS
+    assert df["mode"] == "shadow"
+    assert df["passed"] is False
+    assert df["error_count"] >= 1
+    overlap_issues = [i for i in df["issues"] if i["code"] == "panel_overlap"]
+    assert overlap_issues
+    for iss in df["issues"]:
+        assert set(iss.keys()) == _DRY_FIT_ISSUE_KEYS
+        assert iss["project"] == ""
+        assert iss["cabinet"] == "inset_collision"
+
+
+def test_generate_project_cutlist_shadow_batch_tagging_and_single_compile(monkeypatch, tmp_path):
+    """Multi-project batch cutlist tags project/cabinet on dry_fit issues and compiles each cabinet once."""
+    import cabineteer.server as srv
+    from cabineteer.project import save_project
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    clean_proj = project_from_dict({
+        "name": "proj_clean",
+        "cabinets": [{
+            "name": "left",
+            "config": {
+                "width": 600, "height": 720, "depth": 457,
+                "carcass_joinery": "floating_tenon",
+                "drawer_joinery": "drawer_lock",
+                "drawer_corner_lip_mm": 2.0,
+                "face_top_style": "plain",
+                "face_bottom_style": "plain",
+                "openings": [[133, "drawer"], [110, "drawer"], [110, "drawer"]],
+            },
+        }],
+    })
+    bad_proj = project_from_dict({
+        "name": "proj_bad",
+        "cabinets": [
+            {
+                "name": "inset_cab",
+                "config": {
+                    "width": 600, "height": 720, "depth": 457,
+                    "carcass_joinery": "floating_tenon",
+                    "door_hinge": "blum_clip_top_blumotion_110_inset",
+                    "openings": [[684, "door"]],
+                    "fixed_shelf_positions": [350.0],
+                },
+            },
+            {
+                "name": "legacy_cab",
+                "config": {
+                    "width": 600, "height": 720, "depth": 457,
+                    "carcass_joinery": "dado_rabbet",
+                    "openings": [[684, "door"]],
+                },
+            },
+        ],
+    })
+    save_project(clean_proj)
+    save_project(bad_proj)
+
+    compile_calls = 0
+    real_compile = srv.compile_cabinet
+
+    def _spy_compile(cfg, columns=None, **kw):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(cfg, columns, **kw)
+
+    monkeypatch.setattr(srv, "compile_cabinet", _spy_compile)
+
+    res_dry = _run_coro(srv._tool_generate_project_cutlist({
+        "project_names": ["proj_clean", "proj_bad"],
+        "format": "csv",
+        "dry_run": True,
+    }))
+    assert compile_calls == 3  # 1 in proj_clean + 2 in proj_bad; no double compile
+    data_dry = json.loads(res_dry[0].text)
+    df_dry = data_dry["dry_fit"]
+    assert set(df_dry.keys()) == _DRY_FIT_KEYS
+    assert df_dry["mode"] == "shadow"
+    assert df_dry["passed"] is False
+    assert df_dry["error_count"] >= 1
+    assert any("DADO_RABBET" in c for c in df_dry["caveats"])
+
+    err_issues = [i for i in df_dry["issues"] if i["severity"] == "error"]
+    assert err_issues
+    assert all(i["project"] == "proj_bad" and i["cabinet"] == "inset_cab" for i in err_issues)
+    assert any(i["code"] == "panel_overlap" for i in err_issues)
+    for iss in df_dry["issues"]:
+        assert set(iss.keys()) == _DRY_FIT_ISSUE_KEYS
+
+    # Non-dry-run batch mode still succeeds (non-blocking) and emits identical dry_fit.
+    res_real = _run_coro(srv._tool_generate_project_cutlist({
+        "project_names": ["proj_clean", "proj_bad"],
+        "format": "csv",
+        "dry_run": False,
+    }))
+    assert compile_calls == 6
+    data_real = json.loads(res_real[0].text)
+    assert data_real["files"]
+    assert data_real["dry_fit"] == df_dry
