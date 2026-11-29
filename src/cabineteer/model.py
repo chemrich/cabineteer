@@ -1,4 +1,4 @@
-"""Unified pure-Python 3D Assembly IR and Tier 1 Virtual Dry-Fit.
+"""Unified pure-Python 3D Assembly IR and Tier 1 + Tier 2 Virtual Dry-Fit.
 
 All coordinates are right-handed millimetres in the canonical cabinet frame:
   - Origin ``(0, 0, 0)``: exterior front-bottom-left corner of the carcass
@@ -36,12 +36,30 @@ from .cabinet import (
 from .drawer import drawer_part_offsets
 from .hardware import (
     BLUM_UNDERMOUNT_WIDTH_DEDUCTION,
+    DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM,
+    MIN_THREAD_ENGAGEMENT_MM,
+    STOCKED_DRAWER_FRONT_SCREWS,
     ClearanceReference,
+    MountStyle,
     OverlayType,
+    drawer_front_screw_plan,
     get_hinge,
+    get_pull,
     get_slide,
 )
-from .joinery import CarcassJoinery, DrawerJoineryStyle
+from .joinery import (
+    CarcassJoinery,
+    DominoSpec,
+    DrawerJoineryStyle,
+    carcass_domino_size_for_thickness,
+    get_domino_size,
+)
+from .pulls import (
+    door_leaf_hinge_side,
+    door_leaf_pull_x,
+    door_pull_is_vertical,
+    drill_plan_for_face,
+)
 
 #: Default linear tolerance (mm) for Tier 1 contact, overlap, and tiling checks.
 DEFAULT_TOL_MM: float = 0.05
@@ -55,6 +73,42 @@ MIN_DRAWER_GROOVE_WALL_MM: float = 3.0
 #: Minimum back panel thickness (mm) for a half-lap back capture.
 HALF_LAP_MIN_BACK_MM: float = 9.0
 
+#: Festool DF 500 fixed base-height registration offset (mm) for stock >= 15 mm.
+DF500_BASE_HEIGHT_MM: float = 10.0
+
+#: Minimum stock thickness (mm) for DF 500 base-height registration (t/2 below).
+BASE_REF_MIN_THICKNESS_MM: float = 15.0
+
+#: System-32 setback (mm) for Blum 173L8100 wing mounting-plate pilots.
+HINGE_PLATE_SETBACK_MM: float = 37.0
+
+#: System-32 vertical spacing (mm) between the two 5 mm hinge-plate pilots (±16 mm).
+HINGE_PLATE_PILOT_SPACING_MM: float = 32.0
+
+#: System-32 5 mm Euro screw pilot diameter (mm) for Blum 173L8100 plates.
+HINGE_PLATE_PILOT_DIAMETER_MM: float = 5.0
+
+#: System-32 Euro screw pilot depth (mm) for Blum 173L8100 pre-mounted screws.
+HINGE_PLATE_PILOT_DEPTH_MM: float = 11.5
+
+#: Center coincidence tolerance (mm) for ``coincident_ok_with`` feature pairs.
+COINCIDENT_TOL_MM: float = 0.5
+
+#: Default minimum remaining end wall (mm) behind a blind bore or face mortise.
+MIN_BLIND_BORE_END_WALL_MM: float = 3.0
+
+#: Minimum remaining side wall (mm) on either face of a Domino edge mortise.
+MIN_EDGE_MORTISE_SIDE_WALL_MM: float = 2.0
+
+#: Minimum remaining core wall (mm) between opposing Domino mortises on a divider.
+MIN_OPPOSING_MORTISE_WALL_MM: float = 3.0
+
+#: Nominal shank diameter (mm) for #8 pan-head false-front screws.
+FALSE_FRONT_SCREW_SHANK_DIAMETER_MM: float = 4.2
+
+#: Surface slice thickness (mm) used to represent runner clearance envelopes on bay walls.
+RUNNER_ENVELOPE_THICKNESS_MM: float = 1.0
+
 #: Registry of all Tier 1 DryFitIssue codes. Every code here must have an
 #: explicit triggering test in ``tests/test_assembled_model.py``.
 TIER1_ISSUE_CODES: frozenset[str] = frozenset({
@@ -66,6 +120,23 @@ TIER1_ISSUE_CODES: frozenset[str] = frozenset({
     "drawer_depth_clearance",
     "face_stack_tiling",
 })
+
+#: Registry of all Tier 2 DryFitIssue codes. Every code here must have an
+#: explicit triggering test in ``tests/test_assembled_model.py``.
+TIER2_ISSUE_CODES: frozenset[str] = frozenset({
+    "feature_out_of_bounds",
+    "bore_blow_through",
+    "edge_mortise_thin_wall",
+    "tenon_exceeds_mortises",
+    "pull_screw_reach",
+    "pull_screw_bottom_out",
+    "opposing_divider_mortise",
+    "shelf_pin_obstruction",
+    "feature_collision",
+})
+
+#: Complete registry of all Tier 1 + Tier 2 DryFitIssue codes.
+ALL_ISSUE_CODES: frozenset[str] = TIER1_ISSUE_CODES | TIER2_ISSUE_CODES
 
 
 # ─── Core immutable dataclasses ───────────────────────────────────────────────
@@ -167,7 +238,7 @@ class Mate:
 
 @dataclass(frozen=True)
 class MachiningFeature:
-    """Typed machining or hardware feature (populated in PR 1b)."""
+    """Typed machining or hardware feature positioned in cabinet 3D coords."""
 
     id: str
     host_panel_id: str
@@ -199,6 +270,14 @@ class MachiningFeature:
     coincident_ok_with: tuple[str, ...] = ()
     sourced: bool = True
     source_ref: str = ""
+    meta: tuple[tuple[str, Any], ...] = ()
+
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        """Look up a key in the immutable ``meta`` tuple."""
+        for k, v in self.meta:
+            if k == key:
+                return v
+        return default
 
 
 @dataclass(frozen=True)
@@ -900,15 +979,758 @@ def compile_cabinet(
                 ))
                 mates.append(Mate("top_front_cap", "top", "butt_contact", contact_plane="y"))
 
+    # ── 4. Tier 2 machining & hardware features ───────────────────────────────
+    panel_by_id: dict[str, Panel3D] = {p.id: p for p in panels}
+    features: list[MachiningFeature] = []
+    _compile_domino_mortises(
+        cfg, panels, panel_by_id, n_bays, miter, features, caveats,
+    )
+    _compile_shelf_pins(cfg, panel_by_id, features)
+    _compile_hinges(cfg, bays, panels, panel_by_id, n_bays, features)
+    _compile_pulls_and_fasteners(cfg, bays, panels, panel_by_id, features)
+    _compile_drawer_machining_and_runners(panels, panel_by_id, n_bays, features)
+
     return AssembledCabinet(
         config_snapshot=_snapshot_config(cfg),
         measured=measured,
         panels=tuple(panels),
         mates=tuple(mates),
-        features=(),
+        features=tuple(features),
         verified_joinery=verified_joinery,
         caveats=tuple(caveats),
     )
+
+
+# ─── Tier 2 Feature Compilers ─────────────────────────────────────────────────
+
+
+def _df500_ref_offset(thickness_mm: float) -> float:
+    """Mortise-centre distance from a panel's reference face (DF 500 rule)."""
+    return (
+        DF500_BASE_HEIGHT_MM
+        if thickness_mm >= BASE_REF_MIN_THICKNESS_MM
+        else thickness_mm / 2.0
+    )
+
+
+def _compile_domino_mortises(
+    cfg: CabinetConfig,
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    n_bays: int,
+    miter: bool,
+    features: list[MachiningFeature],
+    caveats: list[str],
+) -> None:
+    """Emit paired Domino mortises for all floating-tenon carcass butt joints."""
+    if cfg.carcass_joinery != CarcassJoinery.FLOATING_TENON:
+        return
+
+    if miter:
+        caveats.append(
+            "Mitered exterior corners (45° beveled ends) omit axis-aligned "
+            "Domino mortise features; divider, shelf, and door-floor butt "
+            "joints are still modeled."
+        )
+
+    side_t = float(cfg.side_thickness)
+    size_key = carcass_domino_size_for_thickness(side_t)
+    size = get_domino_size(size_key)
+    spec = DominoSpec(size_key=size_key, max_spacing=150.0)
+    span = float(cfg.interior_depth)
+    positions = spec.positions_for_span(span)
+    if not positions:
+        return
+
+    depth = float(size.mortise_depth_per_side)
+    half_l = float(size.mortise_length) / 2.0
+    half_w = float(size.mortise_width) / 2.0
+    tenon_len = float(size.tenon_length)
+    src_ref = f"Festool {size.machine} {size_key} (part {size.part_number})"
+
+    base_meta = (
+        ("domino_size", size_key),
+        ("tenon_length", tenon_len),
+        ("mortise_width", float(size.mortise_width)),
+        ("mortise_length", float(size.mortise_length)),
+    )
+
+    def _emit_horizontal_joint(
+        edge_p: Panel3D,
+        face_p: Panel3D,
+        end: Literal["left", "right"],
+        ref_from_top: bool = False,
+    ) -> None:
+        edge_t = edge_p.bbox.size[2]
+        off = _df500_ref_offset(edge_t)
+        zc = (edge_p.bbox.z1 - off) if ref_from_top else (edge_p.bbox.z0 + off)
+        z0, z1 = zc - half_w, zc + half_w
+
+        if end == "left":
+            ex0, ex1 = edge_p.bbox.x0, edge_p.bbox.x0 + depth
+            e_axis: Literal["+x", "-x"] = "+x"
+            fx0, fx1 = face_p.bbox.x1 - depth, face_p.bbox.x1
+            f_axis: Literal["+x", "-x"] = "-x"
+        else:
+            ex0, ex1 = edge_p.bbox.x1 - depth, edge_p.bbox.x1
+            e_axis = "-x"
+            fx0, fx1 = face_p.bbox.x0, face_p.bbox.x0 + depth
+            f_axis = "+x"
+
+        for idx, yc in enumerate(positions):
+            y0, y1 = yc - half_l, yc + half_l
+            mate_id = f"domino_{edge_p.id}_{face_p.id}_{idx}"
+            features.append(MachiningFeature(
+                id=f"{mate_id}_edge",
+                host_panel_id=edge_p.id,
+                kind="domino_mortise",
+                feature_class="paired_tenon",
+                bbox=AABB(ex0, y0, z0, ex1, y1, z1),
+                bore_axis=e_axis,
+                depth_mm=depth,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=MIN_EDGE_MORTISE_SIDE_WALL_MM,
+                mate_id=mate_id,
+                sourced=True,
+                source_ref=src_ref,
+                meta=(("mortise_role", "edge"),) + base_meta,
+            ))
+            features.append(MachiningFeature(
+                id=f"{mate_id}_face",
+                host_panel_id=face_p.id,
+                kind="domino_mortise",
+                feature_class="paired_tenon",
+                bbox=AABB(fx0, y0, z0, fx1, y1, z1),
+                bore_axis=f_axis,
+                depth_mm=depth,
+                min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                min_side_wall_mm=0.0,
+                mate_id=mate_id,
+                sourced=True,
+                source_ref=src_ref,
+                meta=(("mortise_role", "face"),) + base_meta,
+            ))
+
+    def _emit_divider_end_joint(
+        div_p: Panel3D,
+        face_p: Panel3D,
+        end: Literal["bottom", "top"],
+    ) -> None:
+        div_t = div_p.bbox.size[0]
+        xc = div_p.bbox.x0 + _df500_ref_offset(div_t)
+        x0, x1 = xc - half_w, xc + half_w
+
+        if end == "bottom":
+            ez0, ez1 = div_p.bbox.z0, div_p.bbox.z0 + depth
+            e_axis: Literal["+z", "-z"] = "+z"
+            fz0, fz1 = face_p.bbox.z1 - depth, face_p.bbox.z1
+            f_axis: Literal["+z", "-z"] = "-z"
+        else:
+            ez0, ez1 = div_p.bbox.z1 - depth, div_p.bbox.z1
+            e_axis = "-z"
+            fz0, fz1 = face_p.bbox.z0, face_p.bbox.z0 + depth
+            f_axis = "+z"
+
+        for idx, yc in enumerate(positions):
+            y0, y1 = yc - half_l, yc + half_l
+            mate_id = f"domino_{div_p.id}_{face_p.id}_{idx}"
+            features.append(MachiningFeature(
+                id=f"{mate_id}_edge",
+                host_panel_id=div_p.id,
+                kind="domino_mortise",
+                feature_class="paired_tenon",
+                bbox=AABB(x0, y0, ez0, x1, y1, ez1),
+                bore_axis=e_axis,
+                depth_mm=depth,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=MIN_EDGE_MORTISE_SIDE_WALL_MM,
+                mate_id=mate_id,
+                sourced=True,
+                source_ref=src_ref,
+                meta=(("mortise_role", "edge"),) + base_meta,
+            ))
+            features.append(MachiningFeature(
+                id=f"{mate_id}_face",
+                host_panel_id=face_p.id,
+                kind="domino_mortise",
+                feature_class="paired_tenon",
+                bbox=AABB(x0, y0, fz0, x1, y1, fz1),
+                bore_axis=f_axis,
+                depth_mm=depth,
+                min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                min_side_wall_mm=0.0,
+                mate_id=mate_id,
+                sourced=True,
+                source_ref=src_ref,
+                meta=(("mortise_role", "face"),) + base_meta,
+            ))
+
+    side_l = panel_by_id.get("side_L")
+    side_r = panel_by_id.get("side_R")
+    bottom = panel_by_id.get("bottom")
+    top = panel_by_id.get("top")
+
+    if not miter and side_l is not None and side_r is not None:
+        if bottom is not None:
+            _emit_horizontal_joint(bottom, side_l, "left", ref_from_top=False)
+            _emit_horizontal_joint(bottom, side_r, "right", ref_from_top=False)
+        if top is not None:
+            _emit_horizontal_joint(top, side_l, "left", ref_from_top=True)
+            _emit_horizontal_joint(top, side_r, "right", ref_from_top=True)
+
+    for p in panels:
+        if p.role != "carcass":
+            continue
+        if p.id.startswith("divider_"):
+            if bottom is not None:
+                _emit_divider_end_joint(p, bottom, "bottom")
+            if top is not None:
+                _emit_divider_end_joint(p, top, "top")
+        elif p.axis_map == ("x", "y", "z") and p.id not in ("bottom", "top"):
+            # Fixed shelf or door floor
+            if p.bay is None:
+                lw = side_l
+                rw = side_r
+            else:
+                lw = panel_by_id.get("side_L" if p.bay == 0 else f"divider_{p.bay - 1}")
+                rw = panel_by_id.get(
+                    "side_R" if p.bay == n_bays - 1 else f"divider_{p.bay}"
+                )
+            if lw is not None:
+                _emit_horizontal_joint(p, lw, "left", ref_from_top=False)
+            if rw is not None:
+                _emit_horizontal_joint(p, rw, "right", ref_from_top=False)
+
+
+def _compile_shelf_pins(
+    cfg: CabinetConfig,
+    panel_by_id: dict[str, Panel3D],
+    features: list[MachiningFeature],
+) -> None:
+    """Emit System-32 adjustable shelf-pin blind bores on outer sides."""
+    if not getattr(cfg, "adj_shelf_holes", False):
+        return
+    spacing = float(cfg.shelf_pin_spacing)
+    if spacing <= 0.0:
+        return
+
+    side_l = panel_by_id.get("side_L")
+    side_r = panel_by_id.get("side_R")
+    dia = float(cfg.shelf_pin_diameter)
+    rad = dia / 2.0
+    depth = float(cfg.shelf_pin_depth)
+    inset = float(cfg.shelf_pin_row_inset)
+    rear_ref = float(cfg.interior_depth)
+    start_z = float(cfg.shelf_pin_start_z)
+    end_z = float(cfg.shelf_pin_end_z)
+    src_ref = "System-32 5 mm shelf pin (37 mm setback, 32 mm pitch)"
+
+    rows = (("front", inset), ("rear", rear_ref - inset))
+    z = start_z
+    k = 0
+    while z <= end_z + 1e-6:
+        for row_name, y in rows:
+            meta = (
+                ("row", row_name),
+                ("diameter_mm", dia),
+                ("center_y", y),
+                ("center_z", z),
+            )
+            if side_l is not None:
+                features.append(MachiningFeature(
+                    id=f"shelf_pin_side_L_{row_name}_{k}",
+                    host_panel_id="side_L",
+                    kind="shelf_pin",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        side_l.bbox.x1 - depth, y - rad, z - rad,
+                        side_l.bbox.x1, y + rad, z + rad,
+                    ),
+                    bore_axis="-x",
+                    depth_mm=depth,
+                    min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                    min_side_wall_mm=0.0,
+                    coincident_ok_with=("hinge_plate_pilot",),
+                    sourced=True,
+                    source_ref=src_ref,
+                    meta=meta,
+                ))
+            if side_r is not None:
+                features.append(MachiningFeature(
+                    id=f"shelf_pin_side_R_{row_name}_{k}",
+                    host_panel_id="side_R",
+                    kind="shelf_pin",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        side_r.bbox.x0, y - rad, z - rad,
+                        side_r.bbox.x0 + depth, y + rad, z + rad,
+                    ),
+                    bore_axis="+x",
+                    depth_mm=depth,
+                    min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                    min_side_wall_mm=0.0,
+                    coincident_ok_with=("hinge_plate_pilot",),
+                    sourced=True,
+                    source_ref=src_ref,
+                    meta=meta,
+                ))
+        k += 1
+        z = start_z + spacing * k
+
+
+def _compile_hinges(
+    cfg: CabinetConfig,
+    bays: list[CabinetConfig],
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    n_bays: int,
+    features: list[MachiningFeature],
+) -> None:
+    """Emit door hinge cups and paired 173L8100 System-32 mounting-plate pilots."""
+    door_panels = [p for p in panels if p.role == "door"]
+    if not door_panels:
+        return
+
+    # Count leaves per (bay, slot) to distinguish single vs pair doors.
+    leaf_counts: dict[tuple[int, int], int] = {}
+    for dp in door_panels:
+        if dp.bay is not None and dp.slot is not None:
+            key = (dp.bay, dp.slot)
+            leaf_counts[key] = leaf_counts.get(key, 0) + 1
+
+    pilot_r = HINGE_PLATE_PILOT_DIAMETER_MM / 2.0
+    pilot_d = HINGE_PLATE_PILOT_DEPTH_MM
+    half_pitch = HINGE_PLATE_PILOT_SPACING_MM / 2.0
+
+    for dp in door_panels:
+        if dp.bay is None or dp.slot is None:
+            continue
+        bay_cfg = bays[dp.bay]
+        op = bay_cfg.openings[dp.slot]
+        hinge = get_hinge(op.hinge_key or bay_cfg.door_hinge)
+        n_leaves = leaf_counts.get((dp.bay, dp.slot), 1)
+        leaf_idx = dp.leaf if dp.leaf is not None else 0
+        default_hs = op.hinge_side or cfg.door_hinge_side
+        hinge_side = door_leaf_hinge_side(leaf_idx, n_leaves, default=default_hs)
+
+        door_h = dp.bbox.z1 - dp.bbox.z0
+        door_t = dp.bbox.size[1]
+        cup_r = float(hinge.cup_diameter) / 2.0
+        cup_d = float(hinge.cup_depth)
+        cup_x = (
+            dp.bbox.x0 + float(hinge.cup_boring_distance)
+            if hinge_side == "left"
+            else dp.bbox.x1 - float(hinge.cup_boring_distance)
+        )
+        cup_src = f"Blum {hinge.part_number or hinge.name} 35 mm cup"
+
+        # Hinge-side carcass wall and System-32 setback (37 mm; + door_t for inset).
+        is_inset = dp.get_meta("inset", hinge.overlay_type == OverlayType.INSET)
+        plate_y = HINGE_PLATE_SETBACK_MM + (door_t if is_inset else 0.0)
+        plate_src = (
+            f"Blum {hinge.mounting_plate_part or '173L8100'} mounting plate "
+            f"({plate_y:g} mm System-32 setback)"
+        )
+        if hinge_side == "left":
+            wall_id = "side_L" if dp.bay == 0 else f"divider_{dp.bay - 1}"
+            wall_panel = panel_by_id.get(wall_id)
+            wall_axis: Literal["+x", "-x"] = "-x"
+        else:
+            wall_id = "side_R" if dp.bay == n_bays - 1 else f"divider_{dp.bay}"
+            wall_panel = panel_by_id.get(wall_id)
+            wall_axis = "+x"
+
+        for hi, z_local in enumerate(hinge.hinge_positions(door_h)):
+            hz = dp.bbox.z0 + float(z_local)
+            features.append(MachiningFeature(
+                id=f"hinge_cup_{dp.id}_{hi}",
+                host_panel_id=dp.id,
+                kind="hinge_cup",
+                feature_class="blind_bore",
+                bbox=AABB(
+                    cup_x - cup_r, dp.bbox.y1 - cup_d, hz - cup_r,
+                    cup_x + cup_r, dp.bbox.y1, hz + cup_r,
+                ),
+                bore_axis="-y",
+                depth_mm=cup_d,
+                min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                min_side_wall_mm=0.0,
+                sourced=True,
+                source_ref=cup_src,
+                meta=(
+                    ("hinge_index", hi),
+                    ("hinge_side", hinge_side),
+                    ("diameter_mm", float(hinge.cup_diameter)),
+                    ("center_x", cup_x),
+                    ("center_z", hz),
+                ),
+            ))
+
+            if wall_panel is not None:
+                if wall_axis == "-x":
+                    px0, px1 = wall_panel.bbox.x1 - pilot_d, wall_panel.bbox.x1
+                else:
+                    px0, px1 = wall_panel.bbox.x0, wall_panel.bbox.x0 + pilot_d
+                for p_lbl, dz in (("lo", -half_pitch), ("hi", half_pitch)):
+                    pz = hz + dz
+                    features.append(MachiningFeature(
+                        id=f"hinge_plate_{dp.id}_{hi}_{p_lbl}",
+                        host_panel_id=wall_id,
+                        kind="hinge_plate_pilot",
+                        feature_class="blind_bore",
+                        bbox=AABB(
+                            px0, plate_y - pilot_r, pz - pilot_r,
+                            px1, plate_y + pilot_r, pz + pilot_r,
+                        ),
+                        bore_axis=wall_axis,
+                        depth_mm=pilot_d,
+                        min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                        min_side_wall_mm=0.0,
+                        coincident_ok_with=("shelf_pin",),
+                        sourced=True,
+                        source_ref=plate_src,
+                        meta=(
+                            ("hinge_index", hi),
+                            ("door_id", dp.id),
+                            ("pilot_offset_z", dz),
+                            ("diameter_mm", HINGE_PLATE_PILOT_DIAMETER_MM),
+                            ("center_y", plate_y),
+                            ("center_z", pz),
+                        ),
+                    ))
+
+
+def _compile_pulls_and_fasteners(
+    cfg: CabinetConfig,
+    bays: list[CabinetConfig],
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    features: list[MachiningFeature],
+) -> None:
+    """Emit pull bores, pull screws, and drawer false-front mounting screws."""
+    # Count door leaves per (bay, slot) for door_leaf_pull_x.
+    leaf_counts: dict[tuple[int, int], int] = {}
+    for p in panels:
+        if p.role == "door" and p.bay is not None and p.slot is not None:
+            key = (p.bay, p.slot)
+            leaf_counts[key] = leaf_counts.get(key, 0) + 1
+
+    for p in panels:
+        if p.role not in ("face", "door"):
+            continue
+        face_w = p.bbox.size[0]
+        face_h = p.bbox.size[2]
+        face_t = p.bbox.size[1]
+        if face_w <= 0.0 or face_h <= 0.0:
+            continue
+
+        backer_panel: Optional[Panel3D] = None
+        front_gap = 0.0
+        if p.role == "face" and p.bay is not None and p.slot is not None:
+            backer_panel = panel_by_id.get(f"bay{p.bay}_slot{p.slot}_drawer_front")
+            side_l = panel_by_id.get(f"bay{p.bay}_slot{p.slot}_drawer_side_L")
+            if side_l is not None:
+                front_gap = float(side_l.get_meta("front_gap", 2.0))
+
+        # ── 1. Pull bores & pull screws ───────────────────────────────────────
+        pull_key = cfg.drawer_pull if p.role == "face" else cfg.door_pull
+        if pull_key:
+            pull = get_pull(pull_key)
+            if pull.mount_style is not MountStyle.FLUSH:
+                x_override: Optional[float] = None
+                if p.role == "door" and p.bay is not None and p.slot is not None:
+                    bay_cfg = bays[p.bay]
+                    op = bay_cfg.openings[p.slot]
+                    n_leaves = leaf_counts.get((p.bay, p.slot), 1)
+                    leaf_idx = p.leaf if p.leaf is not None else 0
+                    default_hs = op.hinge_side or cfg.door_hinge_side
+                    x_override = door_leaf_pull_x(
+                        face_w,
+                        pull,
+                        leaf_idx,
+                        n_leaves,
+                        hinge_side=default_hs,
+                        inset_mm=cfg.door_pull_inset_mm,
+                    )
+                backer_t = (
+                    backer_panel.bbox.size[1]
+                    if backer_panel is not None
+                    else (float(cfg.drawer_box_thickness) if p.role == "face" else 0.0)
+                )
+                plan = drill_plan_for_face(
+                    face_w,
+                    face_h,
+                    pull,
+                    pull_key,
+                    label=p.id,
+                    face_thickness_mm=face_t,
+                    backer_thickness_mm=backer_t,
+                    x_override_mm=x_override,
+                    edge_band_mode=cfg.edge_band_mode,
+                    edge_band_thickness_mm=cfg.edge_band_thickness_mm,
+                )
+
+                # Vertical bar pulls on doors space their two bores vertically.
+                if (
+                    p.role == "door"
+                    and x_override is not None
+                    and door_pull_is_vertical(pull)
+                    and len(pull.hole_offsets_from_center) > 1
+                ):
+                    cz_local = face_h / 2.0
+                    local_holes = [
+                        (x_override, cz_local + dz)
+                        for dz in pull.hole_offsets_from_center
+                    ]
+                else:
+                    local_holes = [
+                        (h.x_from_left_mm, h.z_from_bottom_mm) for h in plan.holes
+                    ]
+
+                dia = float(pull.bore_diameter)
+                rad = dia / 2.0
+                pull_src = f"Pull {pull.brand} {pull.model_number} ({pull_key})"
+
+                for hi, (hx_l, hz_l) in enumerate(local_holes):
+                    hx = p.bbox.x0 + hx_l
+                    hz = p.bbox.z0 + hz_l
+                    hole_bb = AABB(
+                        hx - rad, p.bbox.y0, hz - rad,
+                        hx + rad, p.bbox.y1, hz + rad,
+                    )
+                    features.append(MachiningFeature(
+                        id=f"pull_bore_{p.id}_{hi}",
+                        host_panel_id=p.id,
+                        kind="pull_bore",
+                        feature_class="through_bore",
+                        bbox=hole_bb,
+                        bore_axis="+y",
+                        depth_mm=face_t,
+                        min_end_wall_mm=0.0,
+                        min_side_wall_mm=0.0,
+                        coincident_ok_with=("pull_screw",),
+                        sourced=True,
+                        source_ref=pull_src,
+                        meta=(
+                            ("pull_key", pull_key),
+                            ("diameter_mm", dia),
+                            ("center_x", hx),
+                            ("center_z", hz),
+                        ),
+                    ))
+                    if plan.screw is not None:
+                        screw = plan.screw
+                        features.append(MachiningFeature(
+                            id=f"pull_screw_{p.id}_{hi}",
+                            host_panel_id=p.id,
+                            kind="pull_screw",
+                            feature_class="through_bore",
+                            bbox=hole_bb,
+                            bore_axis="+y",
+                            depth_mm=float(screw.length_mm),
+                            min_end_wall_mm=0.0,
+                            min_side_wall_mm=0.0,
+                            coincident_ok_with=("pull_bore",),
+                            sourced=True,
+                            source_ref=(
+                                f"Pull screw {screw.thread} x {screw.length_label} "
+                                f"({pull_key})"
+                            ),
+                            meta=(
+                                ("pull_key", pull_key),
+                                ("screw_thread", screw.thread),
+                                ("screw_length_mm", float(screw.length_mm)),
+                                ("backer_panel_id", backer_panel.id if backer_panel is not None else None),
+                                ("front_gap_mm", front_gap),
+                                ("thread_depth_mm", pull.thread_depth_mm),
+                                ("min_engagement_mm", float(MIN_THREAD_ENGAGEMENT_MM)),
+                                ("diameter_mm", dia),
+                                ("center_x", hx),
+                                ("center_z", hz),
+                            ),
+                        ))
+
+        # ── 2. False-front mounting screws (2 per drawer false front) ─────────
+        if p.role == "face" and backer_panel is not None:
+            box_t = backer_panel.bbox.size[1]
+            try:
+                ff_plan = drawer_front_screw_plan(box_t, face_t)
+                screw_len = float(ff_plan.length_mm)
+                screw_sku = ff_plan.sku
+                screw_label = ff_plan.imperial_label
+            except ValueError:
+                fallback = STOCKED_DRAWER_FRONT_SCREWS[0]
+                screw_len = float(fallback.length_mm)
+                screw_sku = fallback.sku
+                screw_label = fallback.imperial_label
+
+            pen = screw_len - box_t
+            bf_w = backer_panel.bbox.size[0]
+            bf_h = backer_panel.bbox.size[2]
+            inset_x = min(35.0, bf_w * 0.15)
+            rad = FALSE_FRONT_SCREW_SHANK_DIAMETER_MM / 2.0
+
+            x_lo = max(p.bbox.x0 + rad + 5.0, backer_panel.bbox.x0 + inset_x)
+            x_hi = min(p.bbox.x1 - rad - 5.0, backer_panel.bbox.x1 - inset_x)
+            if x_hi < x_lo:
+                x_mid = (p.bbox.x0 + p.bbox.x1) * 0.5
+                x_lo = x_hi = x_mid
+
+            # Upper quarter of drawer box front: clears bottom groove & centered pulls.
+            sz_target = backer_panel.bbox.z0 + max(bf_h * 0.75, bf_h - 20.0)
+            sz_min = max(p.bbox.z0 + rad + 5.0, backer_panel.bbox.z0 + rad + 5.0)
+            sz_max = min(p.bbox.z1 - rad - 5.0, backer_panel.bbox.z1 - rad - 5.0)
+            if sz_max < sz_min:
+                sz = (p.bbox.z0 + p.bbox.z1) * 0.5
+            else:
+                sz = min(max(sz_target, sz_min), sz_max)
+
+            ff_src = f"#8 x {screw_label} pan-head false-front screw ({screw_sku})"
+            for side_lbl, sx in (("L", x_lo), ("R", x_hi)):
+                features.append(MachiningFeature(
+                    id=f"false_front_screw_{p.id}_{side_lbl}",
+                    host_panel_id=p.id,
+                    kind="false_front_screw",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        sx - rad, p.bbox.y1 - pen, sz - rad,
+                        sx + rad, p.bbox.y1, sz + rad,
+                    ),
+                    bore_axis="-y",
+                    depth_mm=pen,
+                    min_end_wall_mm=DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM,
+                    min_side_wall_mm=0.0,
+                    sourced=True,
+                    source_ref=ff_src,
+                    meta=(
+                        ("screw_sku", screw_sku),
+                        ("screw_length_mm", screw_len),
+                        ("box_front_id", backer_panel.id),
+                        ("diameter_mm", FALSE_FRONT_SCREW_SHANK_DIAMETER_MM),
+                        ("center_x", sx),
+                        ("center_z", sz),
+                    ),
+                ))
+
+
+def _compile_drawer_machining_and_runners(
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    n_bays: int,
+    features: list[MachiningFeature],
+) -> None:
+    """Emit Blum rear notches (cutaways) and runner clearance envelopes."""
+    t_env = RUNNER_ENVELOPE_THICKNESS_MM
+    for p in panels:
+        if p.canonical != "drawer_box_side" or p.leaf != 0:
+            continue
+        if p.bay is None or p.slot is None:
+            continue
+        slide_key = p.get_meta("slide_key")
+        if not slide_key:
+            continue
+        slide = get_slide(slide_key)
+        prefix = f"bay{p.bay}_slot{p.slot}"
+
+        # 1. Blum rear notches on drawer_box_back (when slide.back_machining is set)
+        if slide.back_machining is not None:
+            bk = panel_by_id.get(f"{prefix}_drawer_back")
+            if bk is not None:
+                bm = slide.back_machining
+                nw = float(bm.notch_min_width_mm)
+                nh = float(bm.notch_height_mm)
+                bk_t = bk.bbox.size[1]
+                notch_src = "Blum INST-TDM563H-563 05.16 p2"
+                for side_lbl, nx0, nx1 in (
+                    ("L", bk.bbox.x0, bk.bbox.x0 + nw),
+                    ("R", bk.bbox.x1 - nw, bk.bbox.x1),
+                ):
+                    features.append(MachiningFeature(
+                        id=f"blum_rear_notch_{prefix}_{side_lbl}",
+                        host_panel_id=bk.id,
+                        kind="blum_rear_notch",
+                        feature_class="cutaway",
+                        bbox=AABB(
+                            nx0, bk.bbox.y0, bk.bbox.z0,
+                            nx1, bk.bbox.y1, bk.bbox.z0 + nh,
+                        ),
+                        bore_axis="+y",
+                        depth_mm=bk_t,
+                        min_end_wall_mm=0.0,
+                        min_side_wall_mm=0.0,
+                        sourced=True,
+                        source_ref=notch_src,
+                        meta=(
+                            ("side", side_lbl),
+                            ("notch_width_mm", nw),
+                            ("notch_height_mm", nh),
+                            ("template_part", bm.template_part),
+                        ),
+                    ))
+
+        # 2. Runner clearance envelopes along the bay's left & right walls
+        #    (slide mounting-screw coordinates are unsourced -> sourced=False)
+        z0 = float(p.get_meta("opening_z0", p.bbox.z0))
+        z1 = float(p.bbox.z1)
+        y0 = float(p.bbox.y0)
+        y1 = float(p.bbox.y1)
+        lw_id = "side_L" if p.bay == 0 else f"divider_{p.bay - 1}"
+        rw_id = "side_R" if p.bay == n_bays - 1 else f"divider_{p.bay}"
+        env_src = (
+            f"{slide.name} runner clearance envelope "
+            "(slide screw coordinates unsourced)"
+        )
+        env_meta = (
+            ("slide_key", slide_key),
+            ("bay", p.bay),
+            ("slot", p.slot),
+        )
+        lw = panel_by_id.get(lw_id)
+        if lw is not None:
+            features.append(MachiningFeature(
+                id=f"runner_env_{prefix}_L",
+                host_panel_id=lw_id,
+                kind="runner_envelope",
+                feature_class="clearance_volume",
+                bbox=AABB(
+                    lw.bbox.x1 - t_env,
+                    max(y0, lw.bbox.y0),
+                    max(z0, lw.bbox.z0),
+                    lw.bbox.x1,
+                    min(y1, lw.bbox.y1),
+                    min(z1, lw.bbox.z1),
+                ),
+                bore_axis="-x",
+                depth_mm=0.0,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=0.0,
+                sourced=False,
+                source_ref=env_src,
+                meta=env_meta,
+            ))
+        rw = panel_by_id.get(rw_id)
+        if rw is not None:
+            features.append(MachiningFeature(
+                id=f"runner_env_{prefix}_R",
+                host_panel_id=rw_id,
+                kind="runner_envelope",
+                feature_class="clearance_volume",
+                bbox=AABB(
+                    rw.bbox.x0,
+                    max(y0, rw.bbox.y0),
+                    max(z0, rw.bbox.z0),
+                    rw.bbox.x0 + t_env,
+                    min(y1, rw.bbox.y1),
+                    min(z1, rw.bbox.z1),
+                ),
+                bore_axis="+x",
+                depth_mm=0.0,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=0.0,
+                sourced=False,
+                source_ref=env_src,
+                meta=env_meta,
+            ))
 
 
 # ─── Tier 1 Virtual Dry-Fit Verifier ──────────────────────────────────────────
@@ -1063,6 +1885,10 @@ def verify_assembly(assembled: AssembledCabinet) -> list[DryFitIssue]:
 
     # ── 5. Face stack vertical tiling checks ──────────────────────────────────
     _check_face_stack_tiling(panels, issues)
+
+    # ── 6. Tier 2 machining & hardware feature checks (bucketed by host) ──────
+    if assembled.features:
+        _verify_tier2_features(assembled, by_id, issues)
 
     return issues
 
@@ -1420,3 +2246,390 @@ def _check_face_stack_tiling(
                         measured=cap_gap,
                         limit=float(expected_gap),
                     ))
+
+
+# ─── Tier 2 Virtual Dry-Fit Verifier ──────────────────────────────────────────
+
+_IN_PLANE_AXES: dict[str, tuple[str, str]] = {
+    "+x": ("y", "z"),
+    "-x": ("y", "z"),
+    "+y": ("x", "z"),
+    "-y": ("x", "z"),
+    "+z": ("x", "y"),
+    "-z": ("x", "y"),
+}
+
+_OPPOSITE_AXIS: dict[str, str] = {
+    "+x": "-x",
+    "-x": "+x",
+    "+y": "-y",
+    "-y": "+y",
+    "+z": "-z",
+    "-z": "+z",
+}
+
+
+def _extent_along(bb: AABB, bore_axis: str) -> float:
+    ax = bore_axis[1]
+    lo, hi = _axis_bounds(bb, ax)
+    return hi - lo
+
+
+def _end_wall_along(host_bb: AABB, feat_bb: AABB, bore_axis: str) -> float:
+    """Remaining material between the bottom of a bore and the host's far face."""
+    if bore_axis == "+x":
+        return host_bb.x1 - feat_bb.x1
+    if bore_axis == "-x":
+        return feat_bb.x0 - host_bb.x0
+    if bore_axis == "+y":
+        return host_bb.y1 - feat_bb.y1
+    if bore_axis == "-y":
+        return feat_bb.y0 - host_bb.y0
+    if bore_axis == "+z":
+        return host_bb.z1 - feat_bb.z1
+    return feat_bb.z0 - host_bb.z0
+
+
+def _in_plane_center_delta(
+    bb_a: AABB, bb_b: AABB, bore_axis: str
+) -> tuple[float, float]:
+    ax1, ax2 = _IN_PLANE_AXES[bore_axis]
+    a1_0, a1_1 = _axis_bounds(bb_a, ax1)
+    b1_0, b1_1 = _axis_bounds(bb_b, ax1)
+    a2_0, a2_1 = _axis_bounds(bb_a, ax2)
+    b2_0, b2_1 = _axis_bounds(bb_b, ax2)
+    return (
+        abs((a1_0 + a1_1) * 0.5 - (b1_0 + b1_1) * 0.5),
+        abs((a2_0 + a2_1) * 0.5 - (b2_0 + b2_1) * 0.5),
+    )
+
+
+def _verify_tier2_features(
+    assembled: AssembledCabinet,
+    by_id: dict[str, Panel3D],
+    issues: list[DryFitIssue],
+) -> None:
+    """Run Tier 2 machining and hardware checks, bucketed by ``host_panel_id``."""
+    by_host: dict[str, list[MachiningFeature]] = {}
+    tenons_by_mate: dict[str, list[MachiningFeature]] = {}
+
+    for feat in assembled.features:
+        by_host.setdefault(feat.host_panel_id, []).append(feat)
+        if feat.feature_class == "paired_tenon" and feat.mate_id:
+            tenons_by_mate.setdefault(feat.mate_id, []).append(feat)
+
+    # Pre-collect horizontal interior carcass panels (fixed shelves, door floors)
+    # for shelf-pin obstruction checks.
+    horiz_interior: list[Panel3D] = [
+        p
+        for p in assembled.panels
+        if p.role == "carcass"
+        and p.axis_map == ("x", "y", "z")
+        and p.id not in ("bottom", "top")
+    ]
+
+    for host_id, host_feats in by_host.items():
+        host = by_id.get(host_id)
+        if host is None:
+            for f in host_feats:
+                issues.append(DryFitIssue(
+                    severity="error",
+                    code="feature_out_of_bounds",
+                    message=(
+                        f"Feature '{f.id}' ({f.kind}) references missing host "
+                        f"panel '{host_id}'."
+                    ),
+                    panel_ids=(host_id,),
+                    feature_ids=(f.id,),
+                    unsourced=not f.sourced,
+                ))
+            continue
+
+        hbb = host.bbox
+        thickness_axis = host.axis_map[2]
+        is_divider = (
+            host.canonical == "column_divider" or host.id.startswith("divider_")
+        )
+
+        # Horizontal panels that meet this vertical wall along X (for shelf pins).
+        mating_shelves: list[Panel3D] = []
+        if host.axis_map[2] == "x" and any(f.kind == "shelf_pin" for f in host_feats):
+            for sh in horiz_interior:
+                # Shelf meets wall at butt contact (gap <= 1 mm) or dado overlap.
+                x_gap = max(sh.bbox.x0, hbb.x0) - min(sh.bbox.x1, hbb.x1)
+                if x_gap <= 1.0:
+                    mating_shelves.append(sh)
+
+        # ── Per-feature checks ────────────────────────────────────────────────
+        for f in host_feats:
+            fbb = f.bbox
+
+            # 1. Host in-plane containment
+            for ax in _IN_PLANE_AXES[f.bore_axis]:
+                f0, f1 = _axis_bounds(fbb, ax)
+                h0, h1 = _axis_bounds(hbb, ax)
+                if f0 < h0 - DEFAULT_TOL_MM or f1 > h1 + DEFAULT_TOL_MM:
+                    over = max(h0 - f0, f1 - h1)
+                    issues.append(DryFitIssue(
+                        severity="error",
+                        code="feature_out_of_bounds",
+                        message=(
+                            f"Feature '{f.id}' ({f.kind}) extends {over:.2f} mm "
+                            f"outside host '{host_id}' along {ax}-axis "
+                            f"([{f0:.1f}, {f1:.1f}] vs [{h0:.1f}, {h1:.1f}])."
+                        ),
+                        panel_ids=(host_id,),
+                        feature_ids=(f.id,),
+                        measured=over,
+                        limit=0.0,
+                        unsourced=not f.sourced,
+                    ))
+                    break
+
+            # 2. Blind-bore / face-mortise end-wall (blow-through)
+            if (
+                f.feature_class in ("blind_bore", "paired_tenon")
+                and f.min_end_wall_mm > 0.0
+            ):
+                end_wall = _end_wall_along(hbb, fbb, f.bore_axis)
+                if end_wall < f.min_end_wall_mm - DEFAULT_TOL_MM:
+                    issues.append(DryFitIssue(
+                        severity="error",
+                        code="bore_blow_through",
+                        message=(
+                            f"Feature '{f.id}' ({f.kind}) in '{host_id}' leaves "
+                            f"{end_wall:.2f} mm end wall (< minimum "
+                            f"{f.min_end_wall_mm:g} mm)."
+                        ),
+                        panel_ids=(host_id,),
+                        feature_ids=(f.id,),
+                        measured=end_wall,
+                        limit=f.min_end_wall_mm,
+                        unsourced=not f.sourced,
+                    ))
+
+            # 3. Edge-mortise side-wall (thickness-axis wall on paired_tenon)
+            if (
+                f.feature_class == "paired_tenon"
+                and f.min_side_wall_mm > 0.0
+                and thickness_axis in _IN_PLANE_AXES[f.bore_axis]
+            ):
+                f0, f1 = _axis_bounds(fbb, thickness_axis)
+                h0, h1 = _axis_bounds(hbb, thickness_axis)
+                side_wall = min(f0 - h0, h1 - f1)
+                if side_wall < f.min_side_wall_mm - DEFAULT_TOL_MM:
+                    issues.append(DryFitIssue(
+                        severity="error",
+                        code="edge_mortise_thin_wall",
+                        message=(
+                            f"Edge mortise '{f.id}' in '{host_id}' leaves only "
+                            f"{side_wall:.2f} mm side wall along {thickness_axis} "
+                            f"(< minimum {f.min_side_wall_mm:g} mm)."
+                        ),
+                        panel_ids=(host_id,),
+                        feature_ids=(f.id,),
+                        measured=side_wall,
+                        limit=f.min_side_wall_mm,
+                        unsourced=not f.sourced,
+                    ))
+
+            # 4. Through-bore pull-screw reach & bottom-out check
+            if f.kind == "pull_screw":
+                stack = hbb.size[1]
+                backer_id = f.get_meta("backer_panel_id")
+                pids: tuple[str, ...] = (host_id,)
+                if backer_id is not None and backer_id in by_id:
+                    stack += by_id[backer_id].bbox.size[1]
+                    pids = (host_id, backer_id)
+                screw_len = float(f.get_meta("screw_length_mm", f.depth_mm))
+                engagement = screw_len - stack
+                min_eng = float(
+                    f.get_meta("min_engagement_mm", MIN_THREAD_ENGAGEMENT_MM)
+                )
+                if engagement < min_eng - DEFAULT_TOL_MM:
+                    issues.append(DryFitIssue(
+                        severity="error",
+                        code="pull_screw_reach",
+                        message=(
+                            f"Pull screw '{f.id}' (length {screw_len:g} mm) "
+                            f"across {stack:g} mm stack leaves only "
+                            f"{engagement:.2f} mm thread engagement "
+                            f"(< minimum {min_eng:g} mm)."
+                        ),
+                        panel_ids=pids,
+                        feature_ids=(f.id,),
+                        measured=engagement,
+                        limit=min_eng,
+                        unsourced=not f.sourced,
+                    ))
+                else:
+                    thread_depth = f.get_meta("thread_depth_mm")
+                    if (
+                        thread_depth is not None
+                        and engagement > float(thread_depth) + DEFAULT_TOL_MM
+                    ):
+                        issues.append(DryFitIssue(
+                            severity="warning",
+                            code="pull_screw_bottom_out",
+                            message=(
+                                f"Pull screw '{f.id}' engagement "
+                                f"{engagement:.2f} mm exceeds pull tapped depth "
+                                f"{float(thread_depth):g} mm — screw will bottom out."
+                            ),
+                            panel_ids=pids,
+                            feature_ids=(f.id,),
+                            measured=engagement,
+                            limit=float(thread_depth),
+                            unsourced=not f.sourced,
+                        ))
+
+            # 5. Shelf pin covered by a mating fixed shelf / door floor
+            if f.kind == "shelf_pin" and mating_shelves:
+                for sh in mating_shelves:
+                    dy = min(fbb.y1, sh.bbox.y1) - max(fbb.y0, sh.bbox.y0)
+                    dz = min(fbb.z1, sh.bbox.z1) - max(fbb.z0, sh.bbox.z0)
+                    if dy > DEFAULT_TOL_MM and dz > DEFAULT_TOL_MM:
+                        issues.append(DryFitIssue(
+                            severity="warning",
+                            code="shelf_pin_obstruction",
+                            message=(
+                                f"Shelf pin '{f.id}' on '{host_id}' "
+                                f"(z={f.get_meta('center_z', (fbb.z0 + fbb.z1) * 0.5):.1f} mm) "
+                                f"is obstructed by '{sh.id}' "
+                                f"(z={sh.bbox.z0:.1f}..{sh.bbox.z1:.1f} mm)."
+                            ),
+                            panel_ids=(host_id, sh.id),
+                            feature_ids=(f.id,),
+                            measured=dz,
+                            limit=0.0,
+                            unsourced=not f.sourced,
+                        ))
+
+        # ── Pairwise feature-to-feature checks on this host ───────────────────
+        nf = len(host_feats)
+        for i in range(nf):
+            fa = host_feats[i]
+            ba = fa.bbox
+            for j in range(i + 1, nf):
+                fb = host_feats[j]
+                bb = fb.bbox
+
+                # Opposing Domino mortises on the two faces of a shared divider
+                if (
+                    is_divider
+                    and fa.kind == "domino_mortise"
+                    and fb.kind == "domino_mortise"
+                    and _OPPOSITE_AXIS.get(fa.bore_axis) == fb.bore_axis
+                ):
+                    dy = min(ba.y1, bb.y1) - max(ba.y0, bb.y0)
+                    dz = min(ba.z1, bb.z1) - max(ba.z0, bb.z0)
+                    if dy > DEFAULT_TOL_MM and dz > DEFAULT_TOL_MM:
+                        d1 = _extent_along(ba, fa.bore_axis)
+                        d2 = _extent_along(bb, fb.bore_axis)
+                        core_wall = hbb.size[0] - d1 - d2
+                        if core_wall < MIN_OPPOSING_MORTISE_WALL_MM - DEFAULT_TOL_MM:
+                            issues.append(DryFitIssue(
+                                severity="warning",
+                                code="opposing_divider_mortise",
+                                message=(
+                                    f"Opposing Domino mortises '{fa.id}' and "
+                                    f"'{fb.id}' on divider '{host_id}' "
+                                    f"({hbb.size[0]:g} mm) leave {core_wall:.2f} mm "
+                                    f"core wall (< {MIN_OPPOSING_MORTISE_WALL_MM:g} mm)."
+                                ),
+                                panel_ids=(host_id,),
+                                feature_ids=(fa.id, fb.id),
+                                measured=core_wall,
+                                limit=MIN_OPPOSING_MORTISE_WALL_MM,
+                                unsourced=not (fa.sourced and fb.sourced),
+                            ))
+                    continue
+
+                dx, dy, dz = ba.overlap_extents(bb)
+                pen = min(dx, dy, dz)
+                if pen <= DEFAULT_TOL_MM:
+                    continue
+
+                # Allowed exact coincidence (e.g. System-32 hinge plate pilot in
+                # 5 mm shelf pin, or pull_screw inside pull_bore)
+                if (
+                    fb.kind in fa.coincident_ok_with
+                    or fa.kind in fb.coincident_ok_with
+                ):
+                    if fa.bore_axis == fb.bore_axis:
+                        d1, d2 = _in_plane_center_delta(ba, bb, fa.bore_axis)
+                        if d1 <= COINCIDENT_TOL_MM and d2 <= COINCIDENT_TOL_MM:
+                            continue
+
+                # Shelf pin inside a drawer runner clearance envelope -> warning
+                if {fa.kind, fb.kind} == {"shelf_pin", "runner_envelope"}:
+                    if fa.bore_axis == fb.bore_axis:
+                        pin = fa if fa.kind == "shelf_pin" else fb
+                        env = fb if fa.kind == "shelf_pin" else fa
+                        issues.append(DryFitIssue(
+                            severity="warning",
+                            code="shelf_pin_obstruction",
+                            message=(
+                                f"Shelf pin '{pin.id}' on '{host_id}' "
+                                f"(z={pin.get_meta('center_z', (pin.bbox.z0 + pin.bbox.z1) * 0.5):.1f} mm) "
+                                f"falls inside drawer runner envelope '{env.id}'."
+                            ),
+                            panel_ids=(host_id,),
+                            feature_ids=(pin.id, env.id),
+                            measured=pen,
+                            limit=0.0,
+                            unsourced=not (pin.sourced and env.sourced),
+                        ))
+                    continue
+
+                # Clearance envelopes do not trigger hard feature_collision
+                # against unrelated features (e.g. bottom/shelf Domino mortises).
+                if (
+                    fa.feature_class == "clearance_volume"
+                    or fb.feature_class == "clearance_volume"
+                ):
+                    continue
+
+                issues.append(DryFitIssue(
+                    severity="error",
+                    code="feature_collision",
+                    message=(
+                        f"Features '{fa.id}' ({fa.kind}) and '{fb.id}' "
+                        f"({fb.kind}) collide on '{host_id}' by "
+                        f"{dx:.2f}×{dy:.2f}×{dz:.2f} mm."
+                    ),
+                    panel_ids=(host_id,),
+                    feature_ids=(fa.id, fb.id),
+                    measured=pen,
+                    limit=DEFAULT_TOL_MM,
+                    unsourced=not (fa.sourced and fb.sourced),
+                ))
+
+    # ── Paired tenon depth closure (D14: depth_a + depth_b >= tenon_length) ───
+    for mate_id, pair in tenons_by_mate.items():
+        if len(pair) != 2:
+            continue
+        fa, fb = pair[0], pair[1]
+        tenon_len = fa.get_meta("tenon_length")
+        if tenon_len is None:
+            tenon_len = fb.get_meta("tenon_length")
+        if tenon_len is None:
+            continue
+        da = min(fa.depth_mm, _extent_along(fa.bbox, fa.bore_axis))
+        db = min(fb.depth_mm, _extent_along(fb.bbox, fb.bore_axis))
+        total_depth = da + db
+        if total_depth < float(tenon_len) - DEFAULT_TOL_MM:
+            issues.append(DryFitIssue(
+                severity="error",
+                code="tenon_exceeds_mortises",
+                message=(
+                    f"Paired Domino mortises '{mate_id}' total depth "
+                    f"{total_depth:.2f} mm ({da:g} + {db:g}) < tenon length "
+                    f"{float(tenon_len):g} mm — joint cannot close."
+                ),
+                panel_ids=(fa.host_panel_id, fb.host_panel_id),
+                feature_ids=(fa.id, fb.id),
+                measured=total_depth,
+                limit=float(tenon_len),
+                unsourced=not (fa.sourced and fb.sourced),
+            ))
