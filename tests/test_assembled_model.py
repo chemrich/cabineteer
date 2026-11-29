@@ -890,3 +890,126 @@ def test_tier2_domino_sizing_and_blum_notches_metadata():
     envs = [f for f in asm.features if f.kind == "runner_envelope"]
     assert len(envs) == 6  # 3 drawers x 2 walls
     assert all(not f.sourced for f in envs)
+
+
+# ─── PR 2a: Cutlist IR Projection Tests ───────────────────────────────────────
+
+
+def test_raw_panels_routes_through_compile_cabinet(monkeypatch):
+    """_raw_panels_for_cabinet calls compile_cabinet and projects CutlistPanels from its Panel3Ds."""
+    import cabineteer.server as srv
+
+    calls: list[tuple[CabinetConfig, list | None]] = []
+    real_compile = srv.compile_cabinet
+
+    def _spy_compile(cfg, columns=None, **kw):
+        calls.append((cfg, columns))
+        return real_compile(cfg, columns, **kw)
+
+    monkeypatch.setattr(srv, "compile_cabinet", _spy_compile)
+
+    cfg = _base_cfg(
+        width=900.0,
+        height=720.0,
+        openings=[],
+        face_top_style="cap",
+        columns=[
+            ColumnConfig(
+                width_mm=423.0,
+                openings=(to_opening([150.0, "drawer"]), to_opening([534.0, "door"])),
+                fixed_shelf_positions=(350.0,),
+            ),
+            ColumnConfig(
+                width_mm=423.0,
+                openings=(to_opening([684.0, "door"]),),
+            ),
+        ],
+    )
+    raw_carcass, raw_6mm, raw_box, raw_faces = srv._raw_panels_for_cabinet(cfg, None)
+    assert len(calls) == 1
+    assert calls[0][0] is cfg
+    assert calls[0][1] is not None and len(calls[0][1]) == 2
+    assert any(p.name == "column_divider" and p.quantity == 1 for p in raw_carcass)
+    assert any(p.name == "top_front_cap" for p in raw_faces)
+    assert any(p.name == "door" for p in raw_faces)
+    assert any(p.name == "drawer_box_bottom" for p in raw_6mm)
+    assert any(p.name == "drawer_box_side" and p.quantity == 2 for p in raw_box)
+
+    # Prove dimensions actually flow from the IR Panel3D.core_dims (not recomputed):
+    # mutate side_L/side_R, back, drawer_box_side, and false_front core_dims in the IR
+    # and confirm _raw_panels_for_cabinet returns the mutated numbers.
+    def _mutated_compile(c, columns=None, **kw):
+        asm = real_compile(c, columns, **kw)
+        new_panels = []
+        for p in asm.panels:
+            if p.canonical == "side":
+                new_panels.append(dataclasses.replace(p, core_dims=(777.0, 444.0, 18.0)))
+            elif p.canonical == "back":
+                new_panels.append(dataclasses.replace(p, core_dims=(666.0, 555.0, 6.0)))
+            elif p.canonical == "drawer_box_side":
+                new_panels.append(dataclasses.replace(p, core_dims=(333.34, 111.16, 12.0)))
+            elif p.canonical == "false_front":
+                new_panels.append(dataclasses.replace(p, core_dims=(412.34, 148.76, 18.0)))
+            else:
+                new_panels.append(p)
+        return dataclasses.replace(asm, panels=tuple(new_panels))
+
+    monkeypatch.setattr(srv, "compile_cabinet", _mutated_compile)
+    c2, b2, x2, f2 = srv._raw_panels_for_cabinet(cfg, None)
+    side_row = next(p for p in c2 if p.name == "side")
+    assert (side_row.length, side_row.width, side_row.quantity) == (777.0, 444.0, 2)
+    back_row = next(p for p in b2 if p.name == "back")
+    assert (back_row.length, back_row.width) == (666.0, 555.0)
+    box_side = next(p for p in x2 if p.name == "drawer_box_side")
+    assert (box_side.length, box_side.width, box_side.quantity) == (333.3, 111.2, 2)
+    ff_row = next(p for p in f2 if p.name == "false_front")
+    assert (ff_row.length, ff_row.width) == (412.3, 148.8)
+
+
+def test_cutlist_projection_contracts_preserved():
+    """Verify PR 2a invariants: raw_6mm heavy bottoms, grain, door swap+grouping, banding, <=0 guard."""
+    # 1. Heavy 12 mm drawer bottom still routes to raw_6mm with grain_direction == "".
+    cfg_heavy = _base_cfg(
+        width=900.0,
+        openings=[to_opening({"height_mm": 200.0, "opening_type": "drawer", "bottom_thickness": 12.0})],
+        edge_band_mode="none",
+    )
+    c, b, x, f = _raw_panels_for_cabinet(cfg_heavy, None)
+    bot_rows = [p for p in b if p.name == "drawer_box_bottom"]
+    assert len(bot_rows) == 1
+    assert bot_rows[0].thickness == 12.0
+    assert bot_rows[0].grain_direction == ""
+    assert all(p.grain_direction == "" for p in b + x)
+    assert all(p.grain_direction == "length" for p in c + f)
+    assert all(p.edge_band == [] for p in c + b + x + f)
+
+    # 2. Pair doors: length=height, width=width, quantity=2; hardwood banding shrinks core & keeps markers.
+    cfg_door = _base_cfg(
+        width=900.0,
+        height=720.0,
+        openings=[to_opening({"height_mm": 684.0, "opening_type": "door", "num_doors": 2})],
+        edge_band_mode="hardwood",
+        edge_band_thickness_mm=2.0,
+    )
+    c_hw, _b_hw, _x_hw, f_hw = _raw_panels_for_cabinet(cfg_door, None)
+    doors = [p for p in f_hw if p.name == "door"]
+    assert len(doors) == 1
+    assert doors[0].quantity == 2
+    assert doors[0].length > doors[0].width  # vertical grain: length=height, width=leaf_width
+    assert doors[0].edge_band == ["all"]
+    assert any(p.edge_band == ["front"] for p in c_hw)
+
+    # 3. <= 0 mm face guard raises ValueError for both false front and door leaf.
+    cfg_tiny_ff = _base_cfg(
+        openings=[(2.0, "drawer"), (100.0, "drawer")],
+        face_gap_mm=10.0,
+    )
+    with pytest.raises(ValueError, match="false front for opening 0 in column 0"):
+        _raw_panels_for_cabinet(cfg_tiny_ff, None)
+
+    cfg_tiny_door = _base_cfg(
+        openings=[(2.0, "door"), (100.0, "drawer")],
+        face_gap_mm=10.0,
+    )
+    with pytest.raises(ValueError, match="door leaf for opening 0 in column 0"):
+        _raw_panels_for_cabinet(cfg_tiny_door, None)
