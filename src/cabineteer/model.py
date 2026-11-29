@@ -987,6 +987,7 @@ def compile_cabinet(
     )
     _compile_shelf_pins(cfg, panel_by_id, features)
     _compile_hinges(cfg, bays, panels, panel_by_id, n_bays, features)
+    _compile_pulls_and_fasteners(cfg, bays, panels, panel_by_id, features)
 
     return AssembledCabinet(
         config_snapshot=_snapshot_config(cfg),
@@ -1396,6 +1397,219 @@ def _compile_hinges(
                             ("center_z", pz),
                         ),
                     ))
+
+
+def _compile_pulls_and_fasteners(
+    cfg: CabinetConfig,
+    bays: list[CabinetConfig],
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    features: list[MachiningFeature],
+) -> None:
+    """Emit pull bores, pull screws, and drawer false-front mounting screws."""
+    # Count door leaves per (bay, slot) for door_leaf_pull_x.
+    leaf_counts: dict[tuple[int, int], int] = {}
+    for p in panels:
+        if p.role == "door" and p.bay is not None and p.slot is not None:
+            key = (p.bay, p.slot)
+            leaf_counts[key] = leaf_counts.get(key, 0) + 1
+
+    for p in panels:
+        if p.role not in ("face", "door"):
+            continue
+        face_w = p.bbox.size[0]
+        face_h = p.bbox.size[2]
+        face_t = p.bbox.size[1]
+        if face_w <= 0.0 or face_h <= 0.0:
+            continue
+
+        backer_panel: Optional[Panel3D] = None
+        front_gap = 0.0
+        if p.role == "face" and p.bay is not None and p.slot is not None:
+            backer_panel = panel_by_id.get(f"bay{p.bay}_slot{p.slot}_drawer_front")
+            side_l = panel_by_id.get(f"bay{p.bay}_slot{p.slot}_drawer_side_L")
+            if side_l is not None:
+                front_gap = float(side_l.get_meta("front_gap", 2.0))
+
+        # ── 1. Pull bores & pull screws ───────────────────────────────────────
+        pull_key = cfg.drawer_pull if p.role == "face" else cfg.door_pull
+        if pull_key:
+            pull = get_pull(pull_key)
+            if pull.mount_style is not MountStyle.FLUSH:
+                x_override: Optional[float] = None
+                if p.role == "door" and p.bay is not None and p.slot is not None:
+                    bay_cfg = bays[p.bay]
+                    op = bay_cfg.openings[p.slot]
+                    n_leaves = leaf_counts.get((p.bay, p.slot), 1)
+                    leaf_idx = p.leaf if p.leaf is not None else 0
+                    default_hs = op.hinge_side or cfg.door_hinge_side
+                    x_override = door_leaf_pull_x(
+                        face_w,
+                        pull,
+                        leaf_idx,
+                        n_leaves,
+                        hinge_side=default_hs,
+                        inset_mm=cfg.door_pull_inset_mm,
+                    )
+                backer_t = (
+                    backer_panel.bbox.size[1]
+                    if backer_panel is not None
+                    else (float(cfg.drawer_box_thickness) if p.role == "face" else 0.0)
+                )
+                plan = drill_plan_for_face(
+                    face_w,
+                    face_h,
+                    pull,
+                    pull_key,
+                    label=p.id,
+                    face_thickness_mm=face_t,
+                    backer_thickness_mm=backer_t,
+                    x_override_mm=x_override,
+                    edge_band_mode=cfg.edge_band_mode,
+                    edge_band_thickness_mm=cfg.edge_band_thickness_mm,
+                )
+
+                # Vertical bar pulls on doors space their two bores vertically.
+                if (
+                    p.role == "door"
+                    and x_override is not None
+                    and door_pull_is_vertical(pull)
+                    and len(pull.hole_offsets_from_center) > 1
+                ):
+                    cz_local = face_h / 2.0
+                    local_holes = [
+                        (x_override, cz_local + dz)
+                        for dz in pull.hole_offsets_from_center
+                    ]
+                else:
+                    local_holes = [
+                        (h.x_from_left_mm, h.z_from_bottom_mm) for h in plan.holes
+                    ]
+
+                dia = float(pull.bore_diameter)
+                rad = dia / 2.0
+                pull_src = f"Pull {pull.brand} {pull.model_number} ({pull_key})"
+
+                for hi, (hx_l, hz_l) in enumerate(local_holes):
+                    hx = p.bbox.x0 + hx_l
+                    hz = p.bbox.z0 + hz_l
+                    hole_bb = AABB(
+                        hx - rad, p.bbox.y0, hz - rad,
+                        hx + rad, p.bbox.y1, hz + rad,
+                    )
+                    features.append(MachiningFeature(
+                        id=f"pull_bore_{p.id}_{hi}",
+                        host_panel_id=p.id,
+                        kind="pull_bore",
+                        feature_class="through_bore",
+                        bbox=hole_bb,
+                        bore_axis="+y",
+                        depth_mm=face_t,
+                        min_end_wall_mm=0.0,
+                        min_side_wall_mm=0.0,
+                        coincident_ok_with=("pull_screw",),
+                        sourced=True,
+                        source_ref=pull_src,
+                        meta=(
+                            ("pull_key", pull_key),
+                            ("diameter_mm", dia),
+                            ("center_x", hx),
+                            ("center_z", hz),
+                        ),
+                    ))
+                    if plan.screw is not None:
+                        screw = plan.screw
+                        features.append(MachiningFeature(
+                            id=f"pull_screw_{p.id}_{hi}",
+                            host_panel_id=p.id,
+                            kind="pull_screw",
+                            feature_class="through_bore",
+                            bbox=hole_bb,
+                            bore_axis="+y",
+                            depth_mm=float(screw.length_mm),
+                            min_end_wall_mm=0.0,
+                            min_side_wall_mm=0.0,
+                            coincident_ok_with=("pull_bore",),
+                            sourced=True,
+                            source_ref=(
+                                f"Pull screw {screw.thread} x {screw.length_label} "
+                                f"({pull_key})"
+                            ),
+                            meta=(
+                                ("pull_key", pull_key),
+                                ("screw_thread", screw.thread),
+                                ("screw_length_mm", float(screw.length_mm)),
+                                ("backer_panel_id", backer_panel.id if backer_panel is not None else None),
+                                ("front_gap_mm", front_gap),
+                                ("thread_depth_mm", pull.thread_depth_mm),
+                                ("min_engagement_mm", float(MIN_THREAD_ENGAGEMENT_MM)),
+                                ("diameter_mm", dia),
+                                ("center_x", hx),
+                                ("center_z", hz),
+                            ),
+                        ))
+
+        # ── 2. False-front mounting screws (2 per drawer false front) ─────────
+        if p.role == "face" and backer_panel is not None:
+            box_t = backer_panel.bbox.size[1]
+            try:
+                ff_plan = drawer_front_screw_plan(box_t, face_t)
+                screw_len = float(ff_plan.length_mm)
+                screw_sku = ff_plan.sku
+                screw_label = ff_plan.imperial_label
+            except ValueError:
+                fallback = STOCKED_DRAWER_FRONT_SCREWS[0]
+                screw_len = float(fallback.length_mm)
+                screw_sku = fallback.sku
+                screw_label = fallback.imperial_label
+
+            pen = screw_len - box_t
+            bf_w = backer_panel.bbox.size[0]
+            bf_h = backer_panel.bbox.size[2]
+            inset_x = min(35.0, bf_w * 0.15)
+            rad = FALSE_FRONT_SCREW_SHANK_DIAMETER_MM / 2.0
+
+            x_lo = max(p.bbox.x0 + rad + 5.0, backer_panel.bbox.x0 + inset_x)
+            x_hi = min(p.bbox.x1 - rad - 5.0, backer_panel.bbox.x1 - inset_x)
+            if x_hi < x_lo:
+                x_mid = (p.bbox.x0 + p.bbox.x1) * 0.5
+                x_lo = x_hi = x_mid
+
+            # Upper quarter of drawer box front: clears bottom groove & centered pulls.
+            sz_target = backer_panel.bbox.z0 + max(bf_h * 0.75, bf_h - 20.0)
+            sz_min = max(p.bbox.z0 + rad + 5.0, backer_panel.bbox.z0 + rad + 5.0)
+            sz_max = min(p.bbox.z1 - rad - 5.0, backer_panel.bbox.z1 - rad - 5.0)
+            if sz_max < sz_min:
+                sz = (p.bbox.z0 + p.bbox.z1) * 0.5
+            else:
+                sz = min(max(sz_target, sz_min), sz_max)
+
+            ff_src = f"#8 x {screw_label} pan-head false-front screw ({screw_sku})"
+            for side_lbl, sx in (("L", x_lo), ("R", x_hi)):
+                features.append(MachiningFeature(
+                    id=f"false_front_screw_{p.id}_{side_lbl}",
+                    host_panel_id=p.id,
+                    kind="false_front_screw",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        sx - rad, p.bbox.y1 - pen, sz - rad,
+                        sx + rad, p.bbox.y1, sz + rad,
+                    ),
+                    bore_axis="-y",
+                    depth_mm=pen,
+                    min_end_wall_mm=DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM,
+                    min_side_wall_mm=0.0,
+                    sourced=True,
+                    source_ref=ff_src,
+                    meta=(
+                        ("screw_sku", screw_sku),
+                        ("screw_length_mm", screw_len),
+                        ("box_front_id", backer_panel.id),
+                        ("diameter_mm", FALSE_FRONT_SCREW_SHANK_DIAMETER_MM),
+                        ("center_x", sx),
+                        ("center_z", sz),
+                    ),
+                ))
 
 
 # ─── Tier 1 Virtual Dry-Fit Verifier ──────────────────────────────────────────
