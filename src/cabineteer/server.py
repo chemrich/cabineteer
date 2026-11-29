@@ -118,7 +118,7 @@ from .drawer import DrawerConfig, box_config_for_opening as _box_config_for_open
 from .evaluation import Issue, Severity, evaluate_cabinet
 from .hardware import (HINGES, SLIDES, LEGS, PULLS, ClearanceReference, OverlayType,
                        LegPattern, get_leg, get_pull, price_for)
-from .model import AssembledCabinet, Panel3D, compile_cabinet
+from .model import AssembledCabinet, Panel3D, compile_cabinet, verify_assembly
 from .pulls import FACE_DRILL_DATUM
 from .joinery import (
     CarcassJoinery,
@@ -4767,6 +4767,67 @@ def _project_cutlist_from_ir(
     return raw_carcass, raw_6mm, raw_box, raw_false_fronts
 
 
+def _compile_and_project_cabinet(
+    cfg: CabinetConfig,
+    columns_raw: list | None,
+) -> tuple[
+    AssembledCabinet,
+    tuple[list[CutlistPanel], list[CutlistPanel], list[CutlistPanel], list[CutlistPanel]],
+]:
+    """Compile a cabinet to ``AssembledCabinet`` once and project cutlist panels."""
+    if not columns_raw and cfg.columns:
+        columns_raw = _columns_dict_from_cfg(cfg)
+    assembled = compile_cabinet(cfg, columns_raw or None)
+    return assembled, _project_cutlist_from_ir(cfg, assembled, columns_raw)
+
+
+def _run_dry_fit_shadow(
+    assembled_entries: list[tuple[str, str, AssembledCabinet]],
+) -> dict[str, Any]:
+    """Run ``verify_assembly`` in shadow mode over compiled cabinets.
+
+    Each entry is ``(project_name, cabinet_name, assembled)``. Returns a
+    structured summary dict without blocking cutlist generation (PR 2b).
+    """
+    issues_out: list[dict[str, Any]] = []
+    caveats: list[str] = []
+    seen_caveats: set[str] = set()
+    error_count = 0
+    warning_count = 0
+
+    for project_name, cabinet_name, assembled in assembled_entries:
+        for cav in assembled.caveats:
+            if cav not in seen_caveats:
+                seen_caveats.add(cav)
+                caveats.append(cav)
+        for issue in verify_assembly(assembled):
+            if issue.severity == "error":
+                error_count += 1
+            else:
+                warning_count += 1
+            issues_out.append({
+                "severity": issue.severity,
+                "code": issue.code,
+                "message": issue.message,
+                "project": issue.project or project_name,
+                "cabinet": issue.cabinet or cabinet_name,
+                "panel_ids": list(issue.panel_ids),
+                "feature_ids": list(issue.feature_ids),
+                "measured": issue.measured,
+                "limit": issue.limit,
+                "unsourced": issue.unsourced,
+            })
+
+    return {
+        "mode": "shadow",
+        "passed": error_count == 0,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "issues": issues_out,
+        "caveats": caveats,
+    }
+
+
 def _raw_panels_for_cabinet(
     cfg: CabinetConfig,
     columns_raw: list | None,
@@ -4778,10 +4839,8 @@ def _raw_panels_for_cabinet(
     so identical-panel consolidation across a multi-cabinet project works
     against the same panel-shape definitions used in single-cabinet output.
     """
-    if not columns_raw and cfg.columns:
-        columns_raw = _columns_dict_from_cfg(cfg)
-    assembled = compile_cabinet(cfg, columns_raw or None)
-    return _project_cutlist_from_ir(cfg, assembled, columns_raw)
+    _, raw_panels = _compile_and_project_cabinet(cfg, columns_raw)
+    return raw_panels
 
 
 _IMPERIAL_SHEET_LABELS = {18: '3/4"', 15: '5/8"', 12: '1/2"', 9: '3/8"', 6: '1/4"'}
@@ -5274,7 +5333,9 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
 
     cfg = _build_cabinet_config(args)
 
-    raw_carcass, raw_6mm, raw_box, raw_false_fronts = _raw_panels_for_cabinet(cfg, columns_raw)
+    assembled, (raw_carcass, raw_6mm, raw_box, raw_false_fronts) = (
+        _compile_and_project_cabinet(cfg, columns_raw)
+    )
 
     # Consolidate each material group
     carcass_panels  = consolidate_bom(raw_carcass)
@@ -5301,6 +5362,7 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
         paper=paper,
         dry_run=dry_run,
     )
+    result["dry_fit"] = _run_dry_fit_shadow([("", name, assembled)])
     return _ok(result)
 
 
@@ -6570,6 +6632,7 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
     hw_lines_all:   list = []
 
     per_cabinet_summary = []
+    assembled_entries: list[tuple[str, str, AssembledCabinet]] = []
     total_cabinets = 0
     band_doc_cfg = None  # first hardwood cfg with a stock spec → banding doc
     band_doc_key = None  # that cfg's band-token key
@@ -6584,7 +6647,8 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
         for cname, cfg in project.resolved():
             total_cabinets += 1
             columns_raw = _columns_dict_from_cfg(cfg)
-            c, b, x, f = _raw_panels_for_cabinet(cfg, columns_raw)
+            assembled, (c, b, x, f) = _compile_and_project_cabinet(cfg, columns_raw)
+            assembled_entries.append((project.name, cname, assembled))
             hw = hardware_bom_for_cabinet_config(cfg, columns_raw)
             if getattr(cfg, "edge_band_mode", "none") != "none":
                 bkey = (cfg.edge_band_mode, cfg.edge_band_thickness_mm,
@@ -6677,6 +6741,7 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
         "cabinet_count": total_cabinets,
         "per_cabinet": per_cabinet_summary,
         **result,
+        "dry_fit": _run_dry_fit_shadow(assembled_entries),
     }
     if batch_names:
         result = {"projects": [p.name for p in projects], **result}
