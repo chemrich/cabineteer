@@ -106,6 +106,7 @@ from .cabinet import (
     build_cabinet_config as _build_cabinet_config,
     bays_from_config as _bays_from_config,
     carcass_panel_dims as _carcass_panel_dims,
+    drawer_box_placement as _drawer_box_placement,
     face_layout as _face_layout,
     openings_span as _openings_span,
     face_placements as _face_placements,
@@ -117,6 +118,7 @@ from .drawer import DrawerConfig, box_config_for_opening as _box_config_for_open
 from .evaluation import Issue, Severity, evaluate_cabinet
 from .hardware import (HINGES, SLIDES, LEGS, PULLS, ClearanceReference, OverlayType,
                        LegPattern, get_leg, get_pull, price_for)
+from .model import AssembledCabinet, Panel3D, compile_cabinet
 from .pulls import FACE_DRILL_DATUM
 from .joinery import (
     CarcassJoinery,
@@ -4344,54 +4346,28 @@ def _face_note(material: str, detail: str) -> str:
     return f"{material.replace('_', ' ')}; {detail}"
 
 
-def _raw_panels_for_cabinet(
+def _project_cutlist_from_ir(
     cfg: CabinetConfig,
+    assembled: AssembledCabinet,
     columns_raw: list | None,
 ) -> tuple[list[CutlistPanel], list[CutlistPanel], list[CutlistPanel], list[CutlistPanel]]:
-    """Build the four raw panel lists (carcass, 6mm, drawer-box, false-front)
-    for a single cabinet config.
+    """Project the 4-tuple of raw ``CutlistPanel`` lists from an ``AssembledCabinet``.
 
-    Shared by ``_tool_generate_cutlist`` and ``_tool_generate_project_cutlist``
-    so identical-panel consolidation across a multi-cabinet project works
-    against the same panel-shape definitions used in single-cabinet output.
+    Every panel's cut size (``core_dims``), finished size (``finished_dims``),
+    material, grain, and edge-banding markers come strictly from
+    ``assembled.panels``. This projection owns cutlist-only concerns:
+    4-tuple bucket routing (including ``drawer_box_bottom`` in ``raw_6mm``),
+    0.1 mm rounding on drawer boxes and faces, leaf/pair grouping, exact row
+    ordering for ``assign_part_ids``, and P4 shop-paper note prose.
     """
-    # ONE column source for all three axes of this function — the carcass
-    # panels, the drawer boxes and the show faces. carcass_panel_dims and
-    # bays_from_config both read `columns=None` as "use cfg.columns"; the box
-    # loop below used to read it as "there are no columns", so a config
-    # carrying columns but called without them produced dividers and faces
-    # for bays whose drawer boxes were silently absent — a cutlist that LOOKS
-    # finished and cannot build the cabinet, which is worse than the bare box
-    # it printed before. No shipping caller reaches it either way
-    # (generate_cutlist pops `columns` out of args before building the config,
-    # and both project paths pass _columns_dict_from_cfg), but one contract is
-    # the whole point of this change.
-    if not columns_raw and cfg.columns:
-        columns_raw = _columns_dict_from_cfg(cfg)
-
-    interior_width = cfg.width - 2 * cfg.side_thickness
-
     # Hardwood edge banding shrinks the CORE cut size by the band thickness
     # per banded edge so finished dims (and face reveals) hold; hot-melt
     # (~0.6 mm veneer) leaves cut dims alone.
     band_t = (float(getattr(cfg, "edge_band_thickness_mm", 0.6))
               if getattr(cfg, "edge_band_mode", "none") == "hardwood" else 0.0)
     miter = getattr(cfg, "carcass_corner_style", "butt") == "miter"
-    # back_capture resolves every back dimension — where the top and bottom
-    # stop, how big the back is cut, and how far interior panels are held
-    # off the rear. "pocket" reproduces the legacy let-in geometry exactly,
-    # including back_style's full-depth top cap.
     geo = back_capture_geometry(cfg)
-    # Interior panels (shelves, dividers) stop at the back's front face.
-    interior_depth = cfg.interior_depth    # the datum, not a second derivation
     under_top = getattr(cfg, "back_style", "full_height") == "under_top" and not miter
-    # Every carcass CUT SIZE comes from cabinet.carcass_panel_dims — the one
-    # source the design payloads, the 3D makers and the assembly-doc mortise
-    # maps also read. This layer owns only what is a cutlist concern: the
-    # material, the grain, the edge-band markers and the note prose. Panels
-    # arrive at FINISHED size; ``.core(band_t)`` is the size the saw cuts
-    # (hardwood banding replaces stock, hot-melt does not).
-    carcass_dims = _carcass_panel_dims(cfg, columns_raw)
 
     def _core_note(finished_l: float, finished_w: float, edges: str) -> str:
         if not band_t:
@@ -4431,26 +4407,25 @@ def _raw_panels_for_cabinet(
     side_bevel = "45° bevels top+bottom ends (long-point dims)" if miter else ""
     tb_bevel = "45° bevels both ends (long-point dims)" if miter else ""
 
-    def _carcass_note(p) -> str:
+    def _carcass_note(p: Panel3D) -> str:
         """The note prose for one carcass panel — a cutlist concern.
 
-        The dimensions come from ``carcass_panel_dims``; only the words are
+        The dimensions come from ``Panel3D.finished_dims``; only the words are
         built here, and every number in them is read off the panel that is
         being described rather than recomputed from the config.
         """
-        if p.kind == "side":
+        fin_l, fin_w, _ = p.finished_dims
+        if p.canonical == "side":
             return _notes(side_bevel, _capture_note("side"),
-                          _core_note(p.length, p.width, "front edge"))
-        if p.kind == "bottom":
+                          _core_note(fin_l, fin_w, "front edge"))
+        if p.canonical == "bottom":
             return _notes(tb_bevel, _capture_note("bottom"),
-                          _core_note(p.length, p.width, "front edge"))
-        if p.kind == "top":
+                          _core_note(fin_l, fin_w, "front edge"))
+        if p.canonical == "top":
             # A "cap" strip is glued onto this front edge (see the
             # top_front_cap row); "flush" covers the same edge with the
             # tall top face itself instead. Either way it is NEVER banded
-            # and the core is not shrunk for it — pre-fix the row demanded
-            # banding on the same edge the cap covers, two contradictory
-            # instructions at once.
+            # and the core is not shrunk for it.
             if cfg.face_top_style == "cap":
                 top_style_note = "front edge covered by the top_front_cap strip — no banding"
             elif cfg.face_top_style == "flush":
@@ -4464,22 +4439,37 @@ def _raw_panels_for_cabinet(
                 top_style_note,
                 _capture_note("top"),
                 "" if cfg.face_top_style != "plain"
-                else _core_note(p.length, p.width, "front edge"))
-        return _core_note(p.length, p.width, "front edge")
+                else _core_note(fin_l, fin_w, "front edge"))
+        return _core_note(fin_l, fin_w, "front edge")
 
+    # ── 1. Carcass panels (preserve exact row order; group sides & dividers) ──
     raw_carcass: list[CutlistPanel] = []
-    for p in carcass_dims:
-        if p.kind == "back":
-            continue          # 6 mm group, emitted with its own note below
-        cut_l, cut_w = p.core(band_t)
+    carcass_ir = [p for p in assembled.panels if p.role == "carcass"]
+    idx = 0
+    while idx < len(carcass_ir):
+        p = carcass_ir[idx]
+        if p.canonical in ("side", "column_divider"):
+            qty = 1
+            while (idx + qty < len(carcass_ir)
+                   and carcass_ir[idx + qty].canonical == p.canonical):
+                qty += 1
+        else:
+            qty = 1
+        cut_l, cut_w, cut_t = p.core_dims
         raw_carcass.append(CutlistPanel(
-            name=p.name, length=cut_l, width=cut_w, thickness=p.thickness,
-            quantity=p.quantity, grain_direction="length",
-            material=cfg.carcass_material,
+            name=p.canonical,
+            length=cut_l,
+            width=cut_w,
+            thickness=cut_t,
+            quantity=qty,
+            grain_direction=p.grain,
+            material=p.material,
             edge_band=list(p.banded_edges),
             notes=_carcass_note(p),
         ))
+        idx += qty
 
+    # ── 2. Back panel (raw_6mm) ───────────────────────────────────────────────
     _stock_note = ("1/4 in plywood" if cfg.back_thickness <= 6.0
                    else f"{cfg.back_thickness:g} mm plywood")
     if geo.capture == "pocket":
@@ -4501,226 +4491,178 @@ def _raw_panels_for_cabinet(
             "edges — cut size includes that engagement",
             "slides in during glue-up; it cannot go in afterwards"
             if geo.captive else "drops in from behind after glue-up")
-    _back = next(p for p in carcass_dims if p.kind == "back")
+    back_p = next(p for p in assembled.panels if p.role == "back")
     raw_6mm: list[CutlistPanel] = [
-        CutlistPanel(name="back", length=_back.length, width=_back.width,
-                     thickness=_back.thickness, quantity=_back.quantity,
-                     grain_direction="", material="baltic_birch",
-                     notes=_back_note),
+        CutlistPanel(
+            name=back_p.canonical,
+            length=back_p.core_dims[0],
+            width=back_p.core_dims[1],
+            thickness=back_p.core_dims[2],
+            quantity=1,
+            grain_direction=back_p.grain,
+            material=back_p.material,
+            notes=_back_note,
+        ),
     ]
 
     raw_box: list[CutlistPanel] = []
     raw_false_fronts: list[CutlistPanel] = []
 
-    # Dividers and per-column fixed shelves were emitted by the loop above —
-    # carcass_panel_dims orders them exactly where the hand-rolled rows used
-    # to sit. What is left here is the opening stack the drawer boxes and
-    # show faces are built from.
-    if columns_raw:
-        norm_cols: list[dict] = columns_raw
-    elif cfg.openings:
-        # Single-column cabinet: treat the opening stack as one full-width
-        # column so drawer boxes and false fronts are generated for its
-        # drawers too — the hardware BOM already orders slides for them, so
-        # the panel lists must match. cfg-level fixed shelves were added
-        # above; the synthetic column carries none.
-        norm_cols = [{"width_mm": interior_width, "openings": cfg.openings}]
-    else:
-        norm_cols = []
+    bays = _bays_from_config(cfg, columns_raw if columns_raw else None)
 
-    if norm_cols:
-        for col in norm_cols:
-            col_width = float(col["width_mm"])
-            col_drawers = _stack_from_column(col)
-            for row in col_drawers:
-                op = _to_opening(row)
-                opening_h, slot_type = op.height_mm, op.opening_type
-                if slot_type != "drawer":
-                    # Doors and open slots have no drawer box; their show
-                    # faces come from face_layout() below.
-                    continue
-                dcfg = _box_config_for_opening(
-                    cfg, col_width, opening_h, interior_depth, op)
-                bw = round(dcfg.box_width, 1)
-                bh = round(dcfg.box_height, 1)
-                bd = round(dcfg.box_depth, 1)
-                bt = dcfg.side_thickness
-                bottom_w = round(dcfg.bottom_panel_width, 1)
-                bottom_d = round(dcfg.bottom_panel_depth, 1)
-                box_material = ("baltic_birch_prefinished"
-                                if cfg.drawer_box_prefinished else "baltic_birch")
-                # Part lengths come from the JOINT, never from the box's
-                # outside dimensions: whichever piece wraps the corner runs
-                # full length and the other is cut short. Listing both at
-                # full size double-counts the corners and the box comes out
-                # oversize in both directions (the pre-2026-08 bug).
-                jspec = dcfg.joinery
-                side_len = round(dcfg.side_panel_length, 1)
-                fb_len = round(dcfg.front_back_panel_length, 1)
-                # Where the box's outside width came from, in one clause, so
-                # the row can be checked against the slide maker's rule
-                # instead of trusted. Undermount runners constrain the
-                # drawer's INSIDE width; the outside grows with the sides.
-                _sl = dcfg.slide
-                if _sl.clearance_reference is ClearanceReference.INSIDE:
-                    width_basis = (
-                        f"box {bw:g} outside = opening {col_width:g} − "
-                        f"{2 * _sl.nominal_side_clearance:g} + 2 × {bt:g} sides; "
-                        f"{dcfg.box_inside_width:g} inside, "
-                        f"{dcfg.side_gap:g} air per side")
-                else:
-                    width_basis = (
-                        f"box {bw:g} outside = opening {col_width:g} − "
-                        f"{2 * _sl.nominal_side_clearance:g}; "
-                        f"{dcfg.side_gap:g} air per side")
-                if jspec.laps_front:
-                    side_note = (
-                        f"cut {2 * jspec.lip:g} mm short of the {bd:g} mm box "
-                        f"depth — {jspec.lip:g} mm lock lip per corner; "
-                        f"confirm the lip on a test corner before batching")
-                    fb_note = (f"full box width — laps the ends of the sides "
-                               f"({width_basis})")
-                else:
-                    side_note = "full box depth — the sides wrap the corners"
-                    fb_note = (
-                        f"cut {2 * (bt - jspec.engagement_x):g} mm short of the "
-                        f"{bw:g} mm box width"
-                        + (f" — seats {jspec.engagement_x:g} mm into each side"
-                           if jspec.engagement_x else " — butts between the sides")
-                        + f" ({width_basis})")
+    # ── 3. Drawer boxes (side/front/back -> raw_box; bottom -> raw_6mm) ───────
+    drawer_groups: dict[tuple[int, int], dict[str, Panel3D]] = {}
+    for p in assembled.panels:
+        if p.role != "drawer_box":
+            continue
+        assert p.bay is not None and p.slot is not None
+        grp = drawer_groups.setdefault((p.bay, p.slot), {})
+        if p.canonical not in grp:
+            grp[p.canonical] = p
 
-                back_machining_clause = drawer_back_machining_note(_sl)
-                back_note = (f"{fb_note}; {back_machining_clause}"
-                             if back_machining_clause else fb_note)
+    for (bay_idx, slot_idx), grp in drawer_groups.items():
+        bay = bays[bay_idx]
+        col_width = float(bay.interior_width)
+        dcfg = _drawer_box_placement(bay, slot_idx).drawer_config
+        p_side = grp["drawer_box_side"]
+        p_front = grp["drawer_box_front"]
+        p_back = grp["drawer_box_back"]
+        p_bot = grp["drawer_box_bottom"]
 
-                raw_box += [
-                    CutlistPanel(name="drawer_box_side", length=side_len,
-                                 width=bh, thickness=bt, quantity=2,
-                                 grain_direction="", material=box_material,
-                                 notes=side_note),
-                    CutlistPanel(name="drawer_box_front", length=fb_len,
-                                 width=bh, thickness=bt, quantity=1,
-                                 grain_direction="", material=box_material,
-                                 notes=fb_note),
-                    CutlistPanel(name="drawer_box_back", length=fb_len,
-                                 width=bh, thickness=bt, quantity=1,
-                                 grain_direction="", material=box_material,
-                                 notes=back_note),
-                ]
-                bottom_label = {6: "1/4 in", 9: "3/8 in", 12: "1/2 in"}.get(
-                    int(round(dcfg.bottom_thickness)),
-                    f"{dcfg.bottom_thickness:.0f} mm",
-                )
-                raw_6mm.append(CutlistPanel(
-                    name="drawer_box_bottom",
-                    length=bottom_w,
-                    width=bottom_d,
-                    thickness=dcfg.bottom_thickness,
-                    quantity=1,
-                    grain_direction="",
-                    material=box_material,
-                    notes=(f"{bottom_label}, dado-captured — sized to the "
-                           f"groove floors, {dcfg.bottom_dado_depth:g} mm "
-                           f"into all four parts "
-                           f"({dcfg.box_inside_width:g} inside the box + "
-                           f"{2 * dcfg.bottom_dado_depth:g} of groove)"),
-                ))
+        bw = round(dcfg.box_width, 1)
+        bd = round(dcfg.box_depth, 1)
+        side_len = round(p_side.core_dims[0], 1)
+        bh = round(p_side.core_dims[1], 1)
+        bt = p_side.core_dims[2]
+        fb_len = round(p_front.core_dims[0], 1)
+        bottom_w = round(p_bot.core_dims[0], 1)
+        bottom_d = round(p_bot.core_dims[1], 1)
+        bottom_t = p_bot.core_dims[2]
 
-    # ── Show faces — single source of truth ───────────────────────────────
-    # All false-front and door-leaf dimensions come from cabinet.face_layout,
-    # the same function the 3D builder extrudes. Widths run flush to the
-    # cabinet exterior at outermost edges and split interior dividers
-    # (INNER_FACE_OVERLAY_MM per neighbour); heights tile the opening span
-    # with cfg.face_gap_mm at every internal boundary. Before 2026-08 this
-    # block sized faces from DrawerConfig's flat 10/3/3 mm overlays — 16 mm
-    # narrow on a flush build, and the height stack physically couldn't fit
-    # (the kids'-desk fronts were cut from that paper).
-    # Gate on face_top_style == "cap" too — an opening-less cap-style
-    # cabinet still has its cap strip (the layout emits it regardless of
-    # openings; gating on norm_cols alone recreated the render-only-cap
-    # divergence). "flush" needs no such gate: it produces no standalone
-    # panel of its own, only a taller drawer face — nothing to force onto
-    # paper when there is no opening to attach a face to.
-    if norm_cols or cfg.face_top_style == "cap":
-        bays = _bays_from_config(cfg, columns_raw if columns_raw else None)
+        jspec = dcfg.joinery
+        _sl = dcfg.slide
+        if _sl.clearance_reference is ClearanceReference.INSIDE:
+            width_basis = (
+                f"box {bw:g} outside = opening {col_width:g} − "
+                f"{2 * _sl.nominal_side_clearance:g} + 2 × {bt:g} sides; "
+                f"{dcfg.box_inside_width:g} inside, "
+                f"{dcfg.side_gap:g} air per side")
+        else:
+            width_basis = (
+                f"box {bw:g} outside = opening {col_width:g} − "
+                f"{2 * _sl.nominal_side_clearance:g}; "
+                f"{dcfg.side_gap:g} air per side")
+        if jspec.laps_front:
+            side_note = (
+                f"cut {2 * jspec.lip:g} mm short of the {bd:g} mm box "
+                f"depth — {jspec.lip:g} mm lock lip per corner; "
+                f"confirm the lip on a test corner before batching")
+            fb_note = (f"full box width — laps the ends of the sides "
+                       f"({width_basis})")
+        else:
+            side_note = "full box depth — the sides wrap the corners"
+            fb_note = (
+                f"cut {2 * (bt - jspec.engagement_x):g} mm short of the "
+                f"{bw:g} mm box width"
+                + (f" — seats {jspec.engagement_x:g} mm into each side"
+                   if jspec.engagement_x else " — butts between the sides")
+                + f" ({width_basis})")
+
+        back_machining_clause = drawer_back_machining_note(_sl)
+        back_note = (f"{fb_note}; {back_machining_clause}"
+                     if back_machining_clause else fb_note)
+
+        raw_box += [
+            CutlistPanel(
+                name=p_side.canonical,
+                length=side_len,
+                width=bh,
+                thickness=bt,
+                quantity=2,
+                grain_direction=p_side.grain,
+                material=p_side.material,
+                notes=side_note,
+            ),
+            CutlistPanel(
+                name=p_front.canonical,
+                length=fb_len,
+                width=bh,
+                thickness=p_front.core_dims[2],
+                quantity=1,
+                grain_direction=p_front.grain,
+                material=p_front.material,
+                notes=fb_note,
+            ),
+            CutlistPanel(
+                name=p_back.canonical,
+                length=fb_len,
+                width=bh,
+                thickness=p_back.core_dims[2],
+                quantity=1,
+                grain_direction=p_back.grain,
+                material=p_back.material,
+                notes=back_note,
+            ),
+        ]
+        bottom_label = {6: "1/4 in", 9: "3/8 in", 12: "1/2 in"}.get(
+            int(round(bottom_t)),
+            f"{bottom_t:.0f} mm",
+        )
+        raw_6mm.append(CutlistPanel(
+            name=p_bot.canonical,
+            length=bottom_w,
+            width=bottom_d,
+            thickness=bottom_t,
+            quantity=1,
+            grain_direction=p_bot.grain,
+            material=p_bot.material,
+            notes=(f"{bottom_label}, dado-captured — sized to the "
+                   f"groove floors, {dcfg.bottom_dado_depth:g} mm "
+                   f"into all four parts "
+                   f"({dcfg.box_inside_width:g} inside the box + "
+                   f"{2 * dcfg.bottom_dado_depth:g} of groove)"),
+        ))
+
+    # ── 4. Show faces, doors, and cap strips ──────────────────────────────────
+    face_ir = [p for p in assembled.panels if p.role in ("face", "door", "cap")]
+    if face_ir:
         gap = cfg.face_gap_mm
-        n_bays = len(bays)
 
-        def _guard(kind: str, p) -> None:
+        def _guard(kind: str, bay_i: int | None, slot_i: int | None,
+                   w: float, h: float) -> None:
             # A gap-trimmed face can go ≤ 0 where the old flat overlays never
             # could — refuse to print garbage rows onto shop paper.
-            if p.width <= 0 or p.height <= 0:
+            if w <= 0 or h <= 0:
                 raise ValueError(
-                    f"{kind} for opening {p.slot} in column {p.bay} computes "
-                    f"{p.width:.1f} × {p.height:.1f} mm — the opening is too "
+                    f"{kind} for opening {slot_i} in column {bay_i} computes "
+                    f"{w:.1f} × {h:.1f} mm — the opening is too "
                     f"small for face_gap_mm {gap:g}. Fix the opening stack "
                     "(evaluate_cabinet reports this as face_clearance).")
 
-        layout = _face_layout(bays)
-        # Keyed by the panel's identity in the layout, not by id(): the
-        # placement pass builds its own FacePanel objects, so object identity
-        # does not survive the call.
-        def _key(fp):
+        def _pl_key(fp):
             return (fp.kind, fp.bay, fp.slot, fp.leaf)
 
-        placements = {_key(fp.panel): fp for fp in _face_placements(bays)}
-        # Where each face sits in its own stack — the note's numbers come
-        # from the panel and its neighbours, never from face_gap_mm. The
-        # hardcoded "{gap} mm gaps above/below" was right at the three
-        # internal boundaries of his sideboard and wrong at BOTH anchored
-        # ends; obeyed literally it wants 647.6 mm of face in a 627.6 mm
-        # span. It is also the only positioning statement on any document —
-        # describe.py suppresses its reveal sentence at the default gap and
-        # the assembly doc says nothing about hanging faces — so it now
-        # carries the datum too.
-        def _edge_txt(v: float, member: str) -> str:
-            """One formula per end; the SIGN is what makes it one formula.
+        placements = {_pl_key(fp.panel): fp for fp in _face_placements(bays)}
 
-            A reveal, flush, or a lap over the member. Writing "0 mm reveal"
-            at an anchored end was a second hardcoded constant standing where
-            the first one had just been removed: a furniture_top bottom face
-            hangs 18 mm OVER the bottom panel, and an inset door has a real
-            2 mm reveal there.
-            """
+        def _edge_txt(v: float, member: str) -> str:
+            """One formula per end; the SIGN is what makes it one formula."""
             if abs(v) < 0.005:
                 return f"flush with the {member}"
             if v > 0:
                 return f"{v:g} mm to the {member}"
             return f"laps the {member} by {-v:g} mm"
 
-        def _position_note(fp) -> str:
-            pl = placements[_key(fp)]
+        def _position_note(pl) -> str:
             datum = (f"{pl.datum:g} mm above the bottom panel's top face"
                      if pl.datum >= 0 else
                      f"{-pl.datum:g} mm BELOW the bottom panel's top face")
-            # ONE clause, deliberately. Consolidation dedups clause by
-            # clause, so splitting this into three let a qty-2 row keep two
-            # "below" answers and a single "above" (the second face's
-            # matched the first's and was deduped) — a part with two answers
-            # to one question and no way to re-pair them.
             return (f"hangs {datum} — below: "
                     f"{_edge_txt(pl.reveal_below, pl.below_member)}, above: "
                     f"{_edge_txt(pl.reveal_above, pl.above_member)}")
 
-        def _overlay_note(fp) -> str:
-            """What each edge meets, and by how much.
-
-            Stated by the MEMBER each edge meets and ordered by that member's
-            ROLE, not left-then-right. A mirrored pair of bays cuts the same
-            panel and consolidates into one row, so a left-then-right
-            sentence handed that row two orderings of one fact — which is
-            what this note was rewritten to stop, and an earlier version of
-            this docstring claimed it had while the code still emitted
-            left-then-right.
-            """
-            pl = placements[_key(fp)]
-
+        def _overlay_note(pl) -> str:
+            """What each edge meets, and by how much."""
             def _lap(v: float, member: str) -> str:
-                # An INSET leaf laps nothing — it sits inside the opening,
-                # and its lap is negative. "full overlay — -2 mm over the
-                # cabinet side" is not a sentence anyone can act on. Against
-                # the partner leaf of a pair the same negative is a GAP, and
-                # that is the number a person setting the pair needs.
                 if member == "meeting leaf":
                     return f"{-v:g} mm gap to the meeting leaf"
                 if v < -0.005:
@@ -4729,10 +4671,7 @@ def _raw_panels_for_cabinet(
                     return f"flush with the {member}"
                 return f"{v:g} mm over the {member}"
 
-            # A drawer face is always full overlay; a door leaf's style is
-            # the HINGE's, and "full overlay — 9.5 mm" was printed for a
-            # half-overlay hinge.
-            if fp.kind == "door":
+            if pl.panel.kind == "door":
                 lead = {"full": "full overlay", "half": "half overlay",
                         "inset": "inset"}.get(
                             _door_overlay_style(cfg), "overlay")
@@ -4748,42 +4687,41 @@ def _raw_panels_for_cabinet(
                 return f"{lead} — {_lap(*edges[0])} at each edge"
             return f"{lead} — {_lap(*edges[0])}, {_lap(*edges[1])}"
 
-        door_groups: dict[tuple[int, int], list] = {}
-        for p in layout:
-            if p.kind == "drawer_face":
-                _guard("false front", p)
-                # Position LAST. A consolidated row covers several physical
-                # faces, so its position clauses multiply while the others
-                # collapse; keeping them at the end clusters them instead of
-                # interleaving them with the banding note.
-                ff_note = _face_note(cfg.face_material, _overlay_note(p))
+        door_groups: dict[tuple[int, int], list[Panel3D]] = {}
+        for p in face_ir:
+            if p.role == "face":
+                fin_w, fin_h, _ = p.finished_dims
+                _guard("false front", p.bay, p.slot, fin_w, fin_h)
+                pl = placements[("drawer_face", p.bay, p.slot, p.leaf)]
+                ff_note = _face_note(cfg.face_material, _overlay_note(pl))
                 if band_t:
                     ff_note += "; " + _core_note(
-                        round(p.width, 1), round(p.height, 1), "4 edges")
-                ff_note += "; " + _position_note(p)
+                        round(fin_w, 1), round(fin_h, 1), "4 edges")
+                ff_note += "; " + _position_note(pl)
                 raw_false_fronts.append(CutlistPanel(
-                    name="false_front",
-                    length=round(p.width - 2 * band_t, 1),
-                    width=round(p.height - 2 * band_t, 1),
-                    thickness=p.thickness,
+                    name=p.canonical,
+                    length=round(p.core_dims[0], 1),
+                    width=round(p.core_dims[1], 1),
+                    thickness=p.core_dims[2],
                     quantity=1,
-                    grain_direction="length",
-                    material=cfg.face_material,
-                    edge_band=["all"],
+                    grain_direction=p.grain,
+                    material=p.material,
+                    edge_band=list(p.banded_edges),
                     notes=ff_note,
                 ))
-            elif p.kind == "door":
+            elif p.role == "door":
+                assert p.bay is not None and p.slot is not None
                 door_groups.setdefault((p.bay, p.slot), []).append(p)
-            elif p.kind == "top_cap":
+            elif p.role == "cap":
                 raw_false_fronts.append(CutlistPanel(
-                    name="top_front_cap",
-                    length=round(p.width, 1),
-                    width=round(p.height, 1),
-                    thickness=p.thickness,
+                    name=p.canonical,
+                    length=round(p.core_dims[0], 1),
+                    width=round(p.core_dims[1], 1),
+                    thickness=p.core_dims[2],
                     quantity=1,
-                    grain_direction="length",
-                    material=cfg.face_material,
-                    edge_band=[],
+                    grain_direction=p.grain,
+                    material=p.material,
+                    edge_band=list(p.banded_edges),
                     notes=_face_note(
                         cfg.face_material,
                         "furniture top front cap — glue to the top panel "
@@ -4792,47 +4730,58 @@ def _raw_panels_for_cabinet(
 
         for (_bay, _slot), leaves in sorted(door_groups.items()):
             p0 = leaves[0]
-            _guard("door leaf", p0)
+            # Doors swap (length=height, width=width) in Panel3D.finished_dims/core_dims.
+            fin_h, fin_w, _ = p0.finished_dims
+            _guard("door leaf", p0.bay, p0.slot, fin_w, fin_h)
             n_leaves = len(leaves)
+            pl0 = placements[("door", p0.bay, p0.slot, p0.leaf)]
             door_note = _face_note(
                 cfg.face_material,
                 (f"{n_leaves} leaf" if n_leaves == 1 else f"{n_leaves} leaves")
                 + (" — width set by the hinge overlay; "
-                   if _door_hinge_overlay(cfg, p0) else
-                   # An inset hinge has no overlay: the leaf is sized to the
-                   # opening less its gaps, so "width set by the hinge
-                   # overlay" names a quantity that is zero.
+                   if _door_hinge_overlay(cfg, pl0.panel) else
                    " — sized to the opening less its gaps (inset hinge); ")
-                # A door leaf's WIDTH comes from the hinge, so the row does
-                # not claim to have chosen it — but whether the leaf sits
-                # OVER the carcass or INSIDE the opening is the first thing
-                # a person needs, and the row said nothing at all.
-                + _overlay_note(p0) + "; "
-                + _position_note(p0))
+                + _overlay_note(pl0) + "; "
+                + _position_note(pl0))
             if band_t:
                 door_note += "; " + _core_note(
-                    round(p0.height, 1), round(p0.width, 1), "4 edges")
+                    round(fin_h, 1), round(fin_w, 1), "4 edges")
             raw_false_fronts.append(CutlistPanel(
-                name="door",
-                length=round(p0.height - 2 * band_t, 1),
-                width=round(p0.width - 2 * band_t, 1),
-                thickness=p0.thickness,
+                name=p0.canonical,
+                length=round(p0.core_dims[0], 1),
+                width=round(p0.core_dims[1], 1),
+                thickness=p0.core_dims[2],
                 quantity=n_leaves,
-                grain_direction="length",
-                material=cfg.face_material,
-                edge_band=["all"],
+                grain_direction=p0.grain,
+                material=p0.material,
+                edge_band=list(p0.banded_edges),
                 notes=door_note,
             ))
 
     # edge_band markers mean "this edge WILL be banded" — strip them when
     # the cabinet has no banding so consumers (band BOM lines, the banding
     # cutlist doc, CSV markers) never claim banding on an unbanded build.
-    # Found via the first mixed batch: the banding doc swept in kapex/kid
-    # panels because markers were attached unconditionally.
     if getattr(cfg, "edge_band_mode", "none") == "none":
         for p in (*raw_carcass, *raw_6mm, *raw_box, *raw_false_fronts):
             p.edge_band = []
     return raw_carcass, raw_6mm, raw_box, raw_false_fronts
+
+
+def _raw_panels_for_cabinet(
+    cfg: CabinetConfig,
+    columns_raw: list | None,
+) -> tuple[list[CutlistPanel], list[CutlistPanel], list[CutlistPanel], list[CutlistPanel]]:
+    """Build the four raw panel lists (carcass, 6mm, drawer-box, false-front)
+    for a single cabinet config via the unified ``AssembledCabinet`` IR.
+
+    Shared by ``_tool_generate_cutlist`` and ``_tool_generate_project_cutlist``
+    so identical-panel consolidation across a multi-cabinet project works
+    against the same panel-shape definitions used in single-cabinet output.
+    """
+    if not columns_raw and cfg.columns:
+        columns_raw = _columns_dict_from_cfg(cfg)
+    assembled = compile_cabinet(cfg, columns_raw or None)
+    return _project_cutlist_from_ir(cfg, assembled, columns_raw)
 
 
 _IMPERIAL_SHEET_LABELS = {18: '3/4"', 15: '5/8"', 12: '1/2"', 9: '3/8"', 6: '1/4"'}
