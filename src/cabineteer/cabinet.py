@@ -26,7 +26,7 @@ except ImportError:
     cq = None  # allow import for type checking / planning without cadquery installed
 
 from .hardware import DrawerSlideSpec, get_slide, LegSpec, get_leg, get_pull, MountStyle
-from .pulls import HingeSide, door_pull_x_center
+from .pulls import HingeSide, door_leaf_hinge_side, door_pull_x_center
 from .joinery import (
     CarcassJoinery,
     DrawerJoineryStyle,
@@ -1850,6 +1850,39 @@ def assert_face_heights_close(
                 "reuse a remembered number.")
 
 
+def resolve_face_styles(
+    cfg0: "CabinetConfig",
+    *,
+    furniture_top: Optional[bool] = None,
+    face_top_style: Optional[str] = None,
+    face_bottom_style: Optional[str] = None,
+) -> tuple[str, str]:
+    """Resolve the effective ``(face_top_style, face_bottom_style)`` pair.
+
+    The precedence is: an explicit style argument on THIS call > the
+    deprecated ``furniture_top`` boolean alias > ``cfg0``'s own stored
+    fields — the same order ``build_cabinet_config`` applies, resolved per
+    axis so a call may pin one end and inherit the other.
+
+    Extracted from :func:`face_layout` so a document that has to REPORT the
+    assumptions it drew under does not have to re-implement the precedence
+    to name them. A second copy of this three-way choice is exactly the
+    drift channel that let one bench card mix a "with cap" top height with
+    a "no cap" bottom height and read clean.
+    """
+    if face_top_style is None or face_bottom_style is None:
+        _legacy_top, _legacy_bottom = (
+            furniture_top_to_styles(furniture_top)
+            if furniture_top is not None else (None, None))
+        if face_top_style is None:
+            face_top_style = (_legacy_top if _legacy_top is not None
+                              else cfg0.face_top_style)
+        if face_bottom_style is None:
+            face_bottom_style = (_legacy_bottom if _legacy_bottom is not None
+                                 else cfg0.face_bottom_style)
+    return face_top_style, face_bottom_style
+
+
 def face_layout(
     bay_configs: "list[CabinetConfig]",
     *,
@@ -1904,14 +1937,9 @@ def face_layout(
     n_bays = len(bay_configs)
     cfg0 = bay_configs[0]
 
-    if face_top_style is None or face_bottom_style is None:
-        _legacy_top, _legacy_bottom = (
-            furniture_top_to_styles(furniture_top)
-            if furniture_top is not None else (None, None))
-        if face_top_style is None:
-            face_top_style = _legacy_top if _legacy_top is not None else cfg0.face_top_style
-        if face_bottom_style is None:
-            face_bottom_style = _legacy_bottom if _legacy_bottom is not None else cfg0.face_bottom_style
+    face_top_style, face_bottom_style = resolve_face_styles(
+        cfg0, furniture_top=furniture_top,
+        face_top_style=face_top_style, face_bottom_style=face_bottom_style)
     has_transition = _door_transition_exists(bay_configs)
 
     # Bay X offsets — adjacent bays share a divider (same rule as the 3D).
@@ -2770,15 +2798,18 @@ def build_multi_bay_cabinet(
                 if not leaves:
                     continue
                 for p in leaves:
-                    if len(leaves) == 2:
-                        # Pair: left leaf hinges left (outer), right leaf hinges
-                        # right (outer). Pulls go on the latch (inner) edges
-                        # regardless of cfg.door_hinge_side.
-                        hs: HingeSide = "left" if p.leaf == 0 else "right"
-                        pull_name = f"bay{bay_idx}_doorpull{slot_idx}_{p.leaf}"
-                    else:
-                        hs = cfg.door_hinge_side
-                        pull_name = f"bay{bay_idx}_doorpull{slot_idx}"
+                    # Pair: left leaf hinges left (outer), right leaf hinges
+                    # right (outer), so both pulls land on the meeting
+                    # edges — regardless of cfg.door_hinge_side, which
+                    # describes a single door. The rule lives in
+                    # pulls.door_leaf_hinge_side so the install card places
+                    # a pull on the same edge this render draws it on.
+                    hs: HingeSide = door_leaf_hinge_side(
+                        p.leaf, len(leaves), cfg.door_hinge_side)
+                    pull_name = (
+                        f"bay{bay_idx}_doorpull{slot_idx}_{p.leaf}"
+                        if len(leaves) == 2
+                        else f"bay{bay_idx}_doorpull{slot_idx}")
                     cx = door_pull_x_center(
                         p.width, pull_spec, hs, cfg.door_pull_inset_mm,
                         vertical=True)

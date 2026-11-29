@@ -157,6 +157,29 @@ FIRES = {
         lambda: ([_cfg(openings=[(684.0, "drawer")]),
                   _cfg(openings=[(684.0, "drawer")])],
                  8.0, None, 6.0),
+    # WIRED 2026-09. These two spent months in UNREACHABLE_BY_DESIGN flagged
+    # "REACHABLE, NOT WIRED" — they sat behind `if drawer_assemblies:`, the
+    # CadQuery path, so a pull too long for its face evaluated clean on every
+    # document that gets printed. evaluate_cabinet now runs them on the real
+    # face rectangles from cabinet.face_layout. Their lines in the other
+    # bucket were DELETED rather than edited, the same way a KNOWN_DEFECTS
+    # entry is retired.
+    "check_drawer_pull":
+        # A 316 mm pull needs 396 mm of face; this one is 300 mm wide.
+        lambda: (_drawer(opening_width=280.0, pull_key="rockler-wnl-288"),),
+    "check_door_pull":
+        lambda: (_door(opening_width=200.0, pull_key="rockler-wnl-288"),),
+    "check_pull_screw_reach":
+        # An 18 mm face over a 70 mm box front is an 88 mm stack; the
+        # longest stocked 8-32 screw is 3" (76.2 mm) and never reaches the
+        # knob. The stack that actually bites in practice is Charlie's
+        # ordinary 18 + 12 = 30 mm, where a stocked screw DOES exist but is
+        # not the 1" one in the hardware box — that case is reported on the
+        # install card, not as an Issue, so the input here is deliberately
+        # extreme to prove the error branch is live.
+        lambda: (_cfg(drawer_box_thickness=70.0,
+                      drawer_pull="generic-knob-bsn-32",
+                      openings=[(133.0, "drawer")]),),
     "check_door_overlay_collisions":
         lambda: (_cfg(width=800.0, side_thickness=6.0,
                       door_hinge="blum_clip_top_blumotion_110_full",
@@ -181,14 +204,6 @@ UNREACHABLE_BY_DESIGN = {
     "check_drawer_in_opening":
         "CadQuery-only, same reason — it measures a built assembly's bounding "
         "box. The pure-Python equivalent is check_drawer_carcass_clearances.",
-    "check_drawer_pull":
-        "REACHABLE IN PRINCIPLE, NOT WIRED. Sits behind `if drawer_assemblies:` "
-        "in evaluate_cabinet and no MCP tool passes assemblies, so a 316 mm "
-        "pull on a 300 mm face evaluates clean. This is the same wiring gap "
-        "#89 fixed for the drawer-joinery checks. Tracked as a review finding; "
-        "move to FIRES when it is wired.",
-    "check_door_pull":
-        "Same as check_drawer_pull — correct, and unreachable from the paper.",
 }
 
 

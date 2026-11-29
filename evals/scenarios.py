@@ -2538,6 +2538,125 @@ _s(Scenario(
 ))
 
 _s(Scenario(
+    name="knob_centred_holes_state_both_datums",
+    prompt=(
+        "I'm fitting centred knobs to the drawer fronts on a 381 x 1168 x "
+        "457 mm tower with 18 mm faces over 12 mm drawer boxes, flush top. "
+        "Give me the hole positions and tell me which edge each one is "
+        "measured from."
+    ),
+    tags=["pulls", "hardware"],
+    difficulty="standard",
+    tool_calls=[
+        ToolCall(
+            tool="design_pulls",
+            args={
+                "width": 381, "height": 1168, "depth": 457,
+                "side_thickness": 18, "bottom_thickness": 18,
+                "top_thickness": 18, "back_thickness": 6,
+                "drawer_box_thickness": 12, "face_gap_mm": 2.5,
+                "face_top_style": "flush", "face_bottom_style": "plain",
+                "drawer_pull": "generic-knob-bsn-32",
+                "drawer_config": [
+                    [296, "drawer"], [296, "drawer"], [180, "drawer"],
+                    [180, "drawer"], [180, "drawer"],
+                ],
+            },
+            label="centred knob holes carry a datum, a bore and a screw",
+            assertions=[
+                Assertion("drawer_slots", Op.LEN_EQ, 5),
+                # A coordinate is not an instruction without its datum.
+                Assertion("drill_datum", Op.CONTAINS, "LEFT edge"),
+                Assertion("drill_datum", Op.CONTAINS, "BOTTOM edge"),
+                # One hole per knob, on the face's vertical mid-line: the
+                # two z datums are equal exactly when the hole is centred.
+                Assertion("drawer_slots.0.drill.holes", Op.LEN_EQ, 1),
+                Assertion("drawer_slots.0.drill.holes.0.x_from_left_mm",
+                          Op.APPROX, 190.5),
+                Assertion("drawer_slots.0.drill.holes.0.z_from_bottom_mm",
+                          Op.APPROX, 147.375),
+                Assertion("drawer_slots.0.drill.holes.0.z_from_top_mm",
+                          Op.APPROX, 147.375),
+                # The flush top face is 196.75, not the 178.75 a plain top
+                # gives — the assumption that produced the height has to
+                # reach the hole, which is the failure this guards.
+                Assertion("drawer_slots.4.face_height_mm", Op.APPROX, 196.75),
+                Assertion("drawer_slots.4.drill.holes.0.z_from_bottom_mm",
+                          Op.APPROX, 98.375),
+                # 3/16" clearance for an 8-32 screw.
+                Assertion("drawer_slots.0.drill.holes.0.diameter_mm",
+                          Op.APPROX, 4.763),
+                # 18 mm face + 12 mm box front = 30 mm of stock to cross,
+                # so the 1" screw in the hardware box does not reach.
+                Assertion("drawer_slots.0.drill.screw.stack_mm", Op.APPROX, 30.0),
+                Assertion("drawer_slots.0.drill.screw.length_label",
+                          Op.EQ, '1-1/2"'),
+                Assertion("drawer_slots.0.drill.screw.fits", Op.IS_TRUE),
+                # The two tall fronts are past the published centring
+                # threshold, and the payload says so rather than obeying
+                # silently.
+                Assertion("drawer_slots.0.drill.suggested_policy",
+                          Op.EQ, "from_top"),
+                Assertion("drawer_slots.2.drill.suggested_policy",
+                          Op.EQ, "center"),
+                Assertion("cabinet_issues", Op.LEN_EQ, 0),
+            ],
+        ),
+    ],
+))
+
+_s(Scenario(
+    name="knob_from_top_holds_one_number_across_a_stack",
+    prompt=(
+        "Same tower, but put the knobs a fixed 2-1/2 inches down from the "
+        "top of every drawer front instead of centring them, so they line "
+        "up the same way on every drawer."
+    ),
+    tags=["pulls", "hardware"],
+    difficulty="advanced",
+    tool_calls=[
+        ToolCall(
+            tool="design_pulls",
+            args={
+                "width": 381, "height": 1168, "depth": 457,
+                "side_thickness": 18, "bottom_thickness": 18,
+                "top_thickness": 18, "back_thickness": 6,
+                "drawer_box_thickness": 12, "face_gap_mm": 2.5,
+                "face_top_style": "flush", "face_bottom_style": "plain",
+                "drawer_pull": "generic-knob-bsn-32",
+                "drawer_pull_vertical": "from_top",
+                "drawer_config": [
+                    [296, "drawer"], [296, "drawer"], [180, "drawer"],
+                    [180, "drawer"], [180, "drawer"],
+                ],
+            },
+            label="from_top gives one distance on every face height",
+            assertions=[
+                Assertion("drawer_pull_vertical", Op.EQ, "from_top"),
+                # The whole point: the SAME distance from the top on faces
+                # of 294.75, 293.5, 177.5 and 196.75 mm. A proportional
+                # policy would give four different numbers here.
+                Assertion("drawer_slots.0.drill.holes.0.z_from_top_mm",
+                          Op.APPROX, 63.5),
+                Assertion("drawer_slots.1.drill.holes.0.z_from_top_mm",
+                          Op.APPROX, 63.5),
+                Assertion("drawer_slots.2.drill.holes.0.z_from_top_mm",
+                          Op.APPROX, 63.5),
+                Assertion("drawer_slots.4.drill.holes.0.z_from_top_mm",
+                          Op.APPROX, 63.5),
+                # ...and the up-from-bottom figure therefore differs per
+                # face, closing on each face's own height.
+                Assertion("drawer_slots.0.drill.holes.0.z_from_bottom_mm",
+                          Op.APPROX, 231.25),
+                Assertion("drawer_slots.2.drill.holes.0.z_from_bottom_mm",
+                          Op.APPROX, 114.0),
+                Assertion("cabinet_issues", Op.LEN_EQ, 0),
+            ],
+        ),
+    ],
+))
+
+_s(Scenario(
     name="design_pulls_ikea_pack_quantity_math",
     prompt=(
         "Design a narrow 5-drawer sideboard (500 × 900 × 550 mm) fitted "

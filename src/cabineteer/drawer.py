@@ -171,10 +171,16 @@ class DrawerConfig:
     # ``pull_count`` of 0 defers to :func:`pulls.recommend_pull_count` (1 for
     # knobs/flush; 1 if face_width ≤ 762 mm (30″), else 2 for surface/edge pulls).
     # ``pull_vertical`` controls the height at which the pull centres sit —
-    # ``"center"`` (default), ``"upper_third"``, or ``"lower_third"``.
+    # ``"center"`` (default), ``"upper_third"``, ``"lower_third"``, or
+    # ``"from_top"``.  ``pull_from_top_mm`` is the fixed distance down from
+    # the face's top edge used by ``"from_top"`` only; ``None`` means
+    # :data:`pulls.STANDARD_FROM_TOP_MM`.  It is a separate field rather
+    # than an overloaded ``pull_vertical`` value so the distance survives a
+    # switch back to ``"center"`` and back again unchanged.
     pull_key: Optional[str] = None
     pull_count: int = 0
     pull_vertical: VerticalPolicy = "center"
+    pull_from_top_mm: Optional[float] = None
 
     def __post_init__(self) -> None:
         """Resolve the size-based bottom-thickness default.
@@ -343,6 +349,7 @@ class DrawerConfig:
             self.pull_key,
             count=self.pull_count,
             vertical=self.pull_vertical,
+            from_top_mm=self.pull_from_top_mm,
         )
 
 
