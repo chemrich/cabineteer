@@ -1601,6 +1601,15 @@ async def list_tools() -> list[types.Tool]:
                         ),
                         "default": "auto",
                     },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "When true, run the full cutlist, sheet-optimization, and "
+                            "hardware BOM pipeline and return the JSON summary without "
+                            "creating directories or writing any files to disk."
+                        ),
+                    },
                 },
                 "required": ["width", "height", "depth"],
             },
@@ -3221,8 +3230,11 @@ async def list_tools() -> list[types.Tool]:
                 inline 'project' payload, or 'project_names' (a list of saved
                 projects — see list_projects) to batch several designs into
                 ONE merged cutlist, sheet optimization, and hardware BOM.
-                Output files land in ~/.cabineteer/cutlists/<name>/ (for a
-                batch, <name> is 'batch_name' or the joined project names).
+                Output files land in ~/.cabineteer/cutlists/<name>/ where
+                <name> is 'output_name' if provided, else 'batch_name' / the
+                joined project names for a batch, or the project name for a
+                single project. Pass dry_run=true to return the full BOM and
+                sheet summary without creating directories or writing files.
 
                 Batches keep per-project identity: identical panels from
                 different projects stay separate rows tagged with their
@@ -3237,6 +3249,26 @@ async def list_tools() -> list[types.Tool]:
                 "properties": {
                     "project_name": {"type": "string"},
                     "project": {"type": "object"},
+                    "output_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional output directory and filename stem under "
+                            "~/.cabineteer/cutlists/<output_name>/. Defaults to "
+                            "the project name (or batch name). Use this for "
+                            "probes or reviews so live project paperwork is not "
+                            "overwritten."
+                        ),
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "When true, run the full cutlist, sheet-optimization, "
+                            "and hardware BOM pipeline and return the JSON "
+                            "summary without creating directories or writing any "
+                            "files to disk."
+                        ),
+                    },
                     "project_names": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -4888,6 +4920,7 @@ def _cutlist_pipeline(
     band_cfg=None,
     band_panels: list | None = None,
     paper: str = "letter",
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Shared post-panel cutlist pipeline: per-thickness sheet optimisation,
     sheet-goods pricing, file output (CSV/JSON/hardware BOM/layout HTML/PDF),
@@ -5032,9 +5065,6 @@ def _cutlist_pipeline(
 
     # ── File output ────────────────────────────────────────────────────────
     pipeline_notes: list[str] = []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path  = out_dir / f"{name}_cutlist.csv"
-    json_path = out_dir / f"{name}_cutlist.json"
     # Per (material, thickness) so sheet_size_overrides show up in the
     # exported JSON's stock declarations too (review 2026-07-29 minor 6);
     # deduped on resulting dims so same-size stocks list once.
@@ -5047,151 +5077,159 @@ def _cutlist_pipeline(
             carcass_sheets.append(sh)
     if not carcass_sheets:
         carcass_sheets = [_make_sheet(18.0)]
-    csv_path.write_text(to_csv(all_panels), encoding="utf-8")
-    json_path.write_text(to_json(all_panels, carcass_sheets), encoding="utf-8")
 
-    files: dict[str, str] = {"csv": str(csv_path), "json": str(json_path)}
+    files: dict[str, str] = {}
 
-    if hw_lines:
-        hw_json_path = out_dir / f"{name}_hardware_bom.json"
-        hw_json_path.write_text(to_hardware_json(hw_lines), encoding="utf-8")
-        files["hardware_bom_json"] = str(hw_json_path)
+    if not dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        csv_path  = out_dir / f"{name}_cutlist.csv"
+        json_path = out_dir / f"{name}_cutlist.json"
+        csv_path.write_text(to_csv(all_panels), encoding="utf-8")
+        json_path.write_text(to_json(all_panels, carcass_sheets), encoding="utf-8")
 
-    layout_groups = []
-    for mt in carcass_mts:
-        mat, t = mt
-        _, opt_res = opt_carcass_by_mt[mt]
-        if opt_res:
-            frac = _IMPERIAL_SHEET_LABELS.get(int(round(t)))
-            suffix = f" ({frac})" if frac else ""
-            mat_label = ("" if mat == "baltic_birch" else
-                         _SHEET_MATERIAL_LABELS.get(
-                             mat, mat.replace("_", " ").title()) + " ")
-            layout_groups.append((
-                f'{t:.0f}mm {mat_label}Carcass{suffix} — {opt_res.sheets_used} sheets',
-                carcass_by_mt[mt], opt_res,
-            ))
-    for mt in parts_mts:
-        mat, t = mt
-        _, opt_res = opt_parts_by_mt[mt]
-        if opt_res:
-            frac = _IMPERIAL_SHEET_LABELS.get(int(round(t)))
-            suffix = f" ({frac})" if frac else ""
-            box_ids  = {id(p) for p in box_panels}
-            has_box  = any(id(p) in box_ids for p in parts_by_mt[mt])
-            has_thin = any(id(p) not in box_ids for p in parts_by_mt[mt])
-            what = ("Drawer Boxes, Backs & Bottoms" if has_box and has_thin
-                    else "Drawer Boxes" if has_box else "Backs & Bottoms")
-            if mat == "baltic_birch_prefinished":
-                what = f"Pre-finished {what}"
-            layout_groups.append((
-                f'{t:.0f}mm {what}{suffix} — {opt_res.sheets_used} sheets',
-                parts_by_mt[mt], opt_res,
-            ))
-    if layout_groups:
-        html = generate_sheet_layout_html(
-            layout_groups, cabinet_name=name, kerf=kerf,
-            hardware_lines=hw_lines or None,
-        )
-        layout_path = out_dir / f"{name}_layout.html"
-        layout_path.write_text(html, encoding="utf-8")
-        files["layout"] = str(layout_path)
+        files = {"csv": str(csv_path), "json": str(json_path)}
 
-        try:
-            pdf_bytes = generate_sheet_layout_pdf(
+        if hw_lines:
+            hw_json_path = out_dir / f"{name}_hardware_bom.json"
+            hw_json_path.write_text(to_hardware_json(hw_lines), encoding="utf-8")
+            files["hardware_bom_json"] = str(hw_json_path)
+
+        layout_groups = []
+        for mt in carcass_mts:
+            mat, t = mt
+            _, opt_res = opt_carcass_by_mt[mt]
+            if opt_res:
+                frac = _IMPERIAL_SHEET_LABELS.get(int(round(t)))
+                suffix = f" ({frac})" if frac else ""
+                mat_label = ("" if mat == "baltic_birch" else
+                             _SHEET_MATERIAL_LABELS.get(
+                                 mat, mat.replace("_", " ").title()) + " ")
+                layout_groups.append((
+                    f'{t:.0f}mm {mat_label}Carcass{suffix} — {opt_res.sheets_used} sheets',
+                    carcass_by_mt[mt], opt_res,
+                ))
+        for mt in parts_mts:
+            mat, t = mt
+            _, opt_res = opt_parts_by_mt[mt]
+            if opt_res:
+                frac = _IMPERIAL_SHEET_LABELS.get(int(round(t)))
+                suffix = f" ({frac})" if frac else ""
+                box_ids  = {id(p) for p in box_panels}
+                has_box  = any(id(p) in box_ids for p in parts_by_mt[mt])
+                has_thin = any(id(p) not in box_ids for p in parts_by_mt[mt])
+                what = ("Drawer Boxes, Backs & Bottoms" if has_box and has_thin
+                        else "Drawer Boxes" if has_box else "Backs & Bottoms")
+                if mat == "baltic_birch_prefinished":
+                    what = f"Pre-finished {what}"
+                layout_groups.append((
+                    f'{t:.0f}mm {what}{suffix} — {opt_res.sheets_used} sheets',
+                    parts_by_mt[mt], opt_res,
+                ))
+        if layout_groups:
+            html = generate_sheet_layout_html(
                 layout_groups, cabinet_name=name, kerf=kerf,
-                hardware_lines=hw_lines or None, paper=paper,
+                hardware_lines=hw_lines or None,
             )
-            pdf_path = out_dir / f"{name}_layout.pdf"
-            pdf_path.write_bytes(pdf_bytes)
-            files["pdf"] = str(pdf_path)
-        except ImportError:
-            pipeline_notes.append(
-                "Layout PDF skipped — reportlab not installed (lite mode).")
+            layout_path = out_dir / f"{name}_layout.html"
+            layout_path.write_text(html, encoding="utf-8")
+            files["layout"] = str(layout_path)
 
-        # Standalone portrait cut-parts documents — the pages taped to the
-        # saw (Charlie, 2026-08-02). One combined doc always; per-project
-        # docs additionally on multi-project batches.
-        try:
-            from .cutlist import (
-                generate_parts_list_pdf, _source_letters_from_groups,
-            )
-            all_parts = [p for _, pnls, _ in layout_groups for p in pnls]
-            all_parts.sort(
-                key=lambda p: (p.source, p.thickness, p.material, p.name))
-            letters = _source_letters_from_groups(layout_groups)
-            p_path = out_dir / f"{name}_parts.pdf"
-            p_path.write_bytes(generate_parts_list_pdf(
-                all_parts, cabinet_name=name, paper=paper,
-                source_letters=letters or None))
-            files["parts_pdf"] = str(p_path)
-            if letters:
-                for src, letter in letters.items():
-                    sub = [p for p in all_parts if p.source == src]
-                    if not sub:
-                        continue
-                    p_path = out_dir / f"{_safe_stem(src, kind='project name')}_parts.pdf"
-                    p_path.write_bytes(generate_parts_list_pdf(
-                        sub, cabinet_name=src, paper=paper,
-                        subtitle=(f"Project {letter} in batch {name} — "
-                                  "part IDs match the batch sheet "
-                                  "layouts.")))
-                    files[f"parts_pdf_{src}"] = str(p_path)
-        except ImportError:
-            pipeline_notes.append(
-                "Parts-list PDF skipped — reportlab not installed "
-                "(lite mode).")
-
-    # ── Banding cutlist (board→strip→piece) ────────────────────────────────
-    # band_cfg is the run's hardwood band config with a purchase spec; the
-    # doc packs every banded panel in the run with that one spec (mixed
-    # per-cabinet band tokens aren't split into separate documents).
-    if (band_cfg is not None
-            and getattr(band_cfg, "edge_band_mode", "none") == "hardwood"
-            and getattr(band_cfg, "edge_band_stock", None)):
-        if band_panels is not None:
-            # The caller scoped the doc to the hardwood band group's own
-            # panels — the edge_band-marker filter would also sweep in
-            # hot-melt cabinets' panels, chop-planning (and double-
-            # provisioning) edges the rolls already cover (review
-            # 2026-07-29 M3). Copy the layout part IDs onto them so the
-            # doc's labels match the drawings.
-            id_by_key = {
-                (p.name, round(p.length, 1), round(p.width, 1),
-                 round(p.thickness, 1), p.grain_direction, p.material,
-                 tuple(p.edge_band), p.source): p.part_id
-                for p in all_panels}
-            for bp in band_panels:
-                bp.part_id = bp.part_id or id_by_key.get(
-                    (bp.name, round(bp.length, 1), round(bp.width, 1),
-                     round(bp.thickness, 1), bp.grain_direction,
-                     bp.material, tuple(bp.edge_band), bp.source), "")
-            banded = [p for p in band_panels if p.edge_band]
-        else:
-            banded = [p for p in all_panels if p.edge_band]
-        if banded:
-            from .cutlist import (generate_banding_cutlist_html,
-                                  generate_banding_cutlist_pdf,
-                                  to_banding_csv)
-            p = out_dir / f"{name}_banding_cutlist.html"
-            p.write_text(generate_banding_cutlist_html(banded, band_cfg, name), encoding="utf-8")
-            files["banding_cutlist_html"] = str(p)
-            p = out_dir / f"{name}_banding_cutlist.csv"
-            p.write_text(to_banding_csv(banded, band_cfg), encoding="utf-8")
-            files["banding_cutlist_csv"] = str(p)
             try:
-                pdf_bytes = generate_banding_cutlist_pdf(
-                    banded, band_cfg, name, paper=paper)
-                p = out_dir / f"{name}_banding_cutlist.pdf"
-                p.write_bytes(pdf_bytes)
-                files["banding_cutlist_pdf"] = str(p)
+                pdf_bytes = generate_sheet_layout_pdf(
+                    layout_groups, cabinet_name=name, kerf=kerf,
+                    hardware_lines=hw_lines or None, paper=paper,
+                )
+                pdf_path = out_dir / f"{name}_layout.pdf"
+                pdf_path.write_bytes(pdf_bytes)
+                files["pdf"] = str(pdf_path)
             except ImportError:
                 pipeline_notes.append(
-                    "Banding PDF skipped — reportlab not installed "
+                    "Layout PDF skipped — reportlab not installed (lite mode).")
+
+            # Standalone portrait cut-parts documents — the pages taped to the
+            # saw (Charlie, 2026-08-02). One combined doc always; per-project
+            # docs additionally on multi-project batches.
+            try:
+                from .cutlist import (
+                    generate_parts_list_pdf, _source_letters_from_groups,
+                )
+                all_parts = [p for _, pnls, _ in layout_groups for p in pnls]
+                all_parts.sort(
+                    key=lambda p: (p.source, p.thickness, p.material, p.name))
+                letters = _source_letters_from_groups(layout_groups)
+                p_path = out_dir / f"{name}_parts.pdf"
+                p_path.write_bytes(generate_parts_list_pdf(
+                    all_parts, cabinet_name=name, paper=paper,
+                    source_letters=letters or None))
+                files["parts_pdf"] = str(p_path)
+                if letters:
+                    for src, letter in letters.items():
+                        sub = [p for p in all_parts if p.source == src]
+                        if not sub:
+                            continue
+                        p_path = out_dir / f"{_safe_stem(src, kind='project name')}_parts.pdf"
+                        p_path.write_bytes(generate_parts_list_pdf(
+                            sub, cabinet_name=src, paper=paper,
+                            subtitle=(f"Project {letter} in batch {name} — "
+                                      "part IDs match the batch sheet "
+                                      "layouts.")))
+                        files[f"parts_pdf_{src}"] = str(p_path)
+            except ImportError:
+                pipeline_notes.append(
+                    "Parts-list PDF skipped — reportlab not installed "
                     "(lite mode).")
+
+        # ── Banding cutlist (board→strip→piece) ────────────────────────────
+        # band_cfg is the run's hardwood band config with a purchase spec; the
+        # doc packs every banded panel in the run with that one spec (mixed
+        # per-cabinet band tokens aren't split into separate documents).
+        if (band_cfg is not None
+                and getattr(band_cfg, "edge_band_mode", "none") == "hardwood"
+                and getattr(band_cfg, "edge_band_stock", None)):
+            if band_panels is not None:
+                # The caller scoped the doc to the hardwood band group's own
+                # panels — the edge_band-marker filter would also sweep in
+                # hot-melt cabinets' panels, chop-planning (and double-
+                # provisioning) edges the rolls already cover (review
+                # 2026-07-29 M3). Copy the layout part IDs onto them so the
+                # doc's labels match the drawings.
+                id_by_key = {
+                    (p.name, round(p.length, 1), round(p.width, 1),
+                     round(p.thickness, 1), p.grain_direction, p.material,
+                     tuple(p.edge_band), p.source): p.part_id
+                    for p in all_panels}
+                for bp in band_panels:
+                    bp.part_id = bp.part_id or id_by_key.get(
+                        (bp.name, round(bp.length, 1), round(bp.width, 1),
+                         round(bp.thickness, 1), bp.grain_direction,
+                         bp.material, tuple(bp.edge_band), bp.source), "")
+                banded = [p for p in band_panels if p.edge_band]
+            else:
+                banded = [p for p in all_panels if p.edge_band]
+            if banded:
+                from .cutlist import (generate_banding_cutlist_html,
+                                      generate_banding_cutlist_pdf,
+                                      to_banding_csv)
+                p = out_dir / f"{name}_banding_cutlist.html"
+                p.write_text(generate_banding_cutlist_html(banded, band_cfg, name), encoding="utf-8")
+                files["banding_cutlist_html"] = str(p)
+                p = out_dir / f"{name}_banding_cutlist.csv"
+                p.write_text(to_banding_csv(banded, band_cfg), encoding="utf-8")
+                files["banding_cutlist_csv"] = str(p)
+                try:
+                    pdf_bytes = generate_banding_cutlist_pdf(
+                        banded, band_cfg, name, paper=paper)
+                    p = out_dir / f"{name}_banding_cutlist.pdf"
+                    p.write_bytes(pdf_bytes)
+                    files["banding_cutlist_pdf"] = str(p)
+                except ImportError:
+                    pipeline_notes.append(
+                        "Banding PDF skipped — reportlab not installed "
+                        "(lite mode).")
 
     # ── Build result ───────────────────────────────────────────────────────
     result: dict[str, Any] = {
+        **({"dry_run": True} if dry_run else {}),
         **({"notes": pipeline_notes} if pipeline_notes else {}),
         "panel_count": len(all_panels),
         "sheet_goods": sheet_goods,
@@ -5281,6 +5319,7 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
     paper        = str(args.pop("paper", "letter")).lower()
     if paper not in ("letter", "a4"):
         raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
+    dry_run      = bool(args.pop("dry_run", False))
     name         = _safe_stem(args.pop("name", "cabinet"), kind="cutlist name")
     columns_raw  = args.pop("columns", None)
 
@@ -5311,6 +5350,7 @@ async def _tool_generate_cutlist(args: dict) -> list[types.TextContent]:
         optimizer_overrides=optimizer_overrides,
         band_cfg=cfg,
         paper=paper,
+        dry_run=dry_run,
     )
     return _ok(result)
 
@@ -6518,25 +6558,35 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
     batch_names = list(dict.fromkeys(
         str(n) for n in raw_names
     ))  # de-dupe, order-preserving — a repeated name would double-count panels
+    raw_output_name = args.get("output_name")
+    dry_run = bool(args.get("dry_run", False))
     result_notes: list[str] = []
     if batch_names:
         from .project import load_project, project_path
         projects = [load_project(n) for n in batch_names]
         explicit_batch_name = args.get("batch_name")
         if explicit_batch_name:
-            out_name = str(explicit_batch_name)
-            # Reusing a saved project's name would silently overwrite that
-            # project's own cutlist files under ~/.cabineteer/cutlists/.
-            if project_path(out_name).exists() and out_name not in batch_names:
-                result_notes.append(
-                    f"batch_name {out_name!r} matches a saved project — its "
-                    f"cutlist files in ~/.cabineteer/cutlists/{out_name}/ "
-                    f"are overwritten by this batch."
-                )
+            project_label = str(explicit_batch_name)
         else:
-            out_name = "-".join(p.name for p in projects)
-            if len(out_name) > _MAX_STEM_LEN:
-                out_name = out_name[:_MAX_STEM_LEN].rstrip(".- ")
+            project_label = "-".join(p.name for p in projects)
+            if len(project_label) > _MAX_STEM_LEN:
+                project_label = project_label[:_MAX_STEM_LEN].rstrip(".- ")
+        if raw_output_name is not None:
+            out_name = _safe_stem(raw_output_name, kind="output_name")
+        else:
+            out_name = _safe_stem(project_label, kind="batch name")
+        # Reusing a saved project's name would silently overwrite that
+        # project's own cutlist files under ~/.cabineteer/cutlists/.
+        if (not dry_run
+                and (explicit_batch_name or raw_output_name is not None)
+                and project_path(out_name).exists()
+                and out_name not in batch_names):
+            which = "output_name" if raw_output_name is not None else "batch_name"
+            result_notes.append(
+                f"{which} {out_name!r} matches a saved project — its "
+                f"cutlist files in ~/.cabineteer/cutlists/{out_name}/ "
+                f"are overwritten by this batch."
+            )
     else:
         if args.get("batch_name"):
             return _err(
@@ -6544,10 +6594,11 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
                 "with it, or omit it for a single project."
             )
         projects = [_project_from_args(args)]
-        out_name = projects[0].name
-    # Inline project payloads and batch names skip save_project's validation,
-    # so re-check before the name becomes an output directory / file stem.
-    _safe_stem(out_name, kind="batch name" if batch_names else "project name")
+        project_label = projects[0].name
+        if raw_output_name is not None:
+            out_name = _safe_stem(raw_output_name, kind="output_name")
+        else:
+            out_name = _safe_stem(project_label, kind="project name")
 
     fmt          = args.get("format", "both")
     sheet_length = float(args.get("sheet_length", 2440))
@@ -6669,9 +6720,11 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
         band_cfg=band_doc_cfg,
         band_panels=band_doc_panels if band_doc_cfg is not None else None,
         paper=paper,
+        dry_run=dry_run,
     )
     result = {
-        "project": out_name,
+        "project": project_label,
+        **({"output_name": out_name} if raw_output_name is not None else {}),
         "cabinet_count": total_cabinets,
         "per_cabinet": per_cabinet_summary,
         **result,
