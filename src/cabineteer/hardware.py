@@ -1635,6 +1635,140 @@ def get_pull_preset(key: str) -> PullPreset:
         ) from None
 
 
+# ─── False-Front Mounting Screws ──────────────────────────────────────────────
+#
+# Applied drawer false fronts are fastened from inside the drawer-box sub-front
+# with #8 pan-head / washer-head cabinet screws.  The screw passes through the
+# full box-front thickness and bites into the back of the false front, so its
+# length must stay strictly shy of ``box_front_thickness + face_thickness`` by
+# at least ``DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM`` to absorb sheet-thickness
+# tolerance (18 mm ply routinely runs 17.4–17.8 mm), washer-head seating, and
+# tip blowout on the show surface.
+#
+# Hardcoding #8 × 1-1/4" (31.75 mm) poked 2 mm through the show face on 12 mm
+# Baltic birch drawer boxes + 18 mm false fronts (30 mm total stack).
+
+#: Minimum wood remaining between the screw tip and the show face (mm).
+DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM: float = 3.0
+
+
+@dataclass(frozen=True)
+class DrawerFrontScrewSpec:
+    """One stocked #8 pan-head / washer-head cabinet screw for false fronts."""
+    imperial_label: str      # e.g. '1"', '1-1/4"'
+    length_mm: float         # exact inch → mm (inches × 25.4)
+    sku: str                 # PRICE_LIST / HardwareLine SKU
+    pack_quantity: int = 100
+
+
+#: Standard stocked #8 pan-head / washer-head cabinet screw lengths (ascending).
+#: Kept as literal published inch sizes converted via exact 25.4 mm/in so
+#: clearance checks test the real fastener rather than a rounded nominal.
+STOCKED_DRAWER_FRONT_SCREWS: tuple[DrawerFrontScrewSpec, ...] = (
+    DrawerFrontScrewSpec('5/8"',   15.875, "screw-8x16-panhead-100pk"),
+    DrawerFrontScrewSpec('3/4"',   19.05,  "screw-8x19-panhead-100pk"),
+    DrawerFrontScrewSpec('1"',     25.4,   "screw-8x25-panhead-100pk"),
+    DrawerFrontScrewSpec('1-1/4"', 31.75,  "screw-8x32-panhead-100pk"),
+    DrawerFrontScrewSpec('1-1/2"', 38.1,   "screw-8x38-panhead-100pk"),
+    DrawerFrontScrewSpec('1-3/4"', 44.45,  "screw-8x44-panhead-100pk"),
+    DrawerFrontScrewSpec('2"',     50.8,   "screw-8x51-panhead-100pk"),
+)
+
+
+@dataclass(frozen=True)
+class DrawerFrontScrewPlan:
+    """Selected false-front mounting screw and its stack geometry."""
+    screw: DrawerFrontScrewSpec
+    box_front_thickness_mm: float
+    face_thickness_mm: float
+    stack_mm: float
+    penetration_mm: float    # screw.length_mm − box_front_thickness_mm
+    clearance_mm: float      # stack_mm − screw.length_mm (wood before show face)
+
+    @property
+    def sku(self) -> str:
+        return self.screw.sku
+
+    @property
+    def imperial_label(self) -> str:
+        return self.screw.imperial_label
+
+    @property
+    def length_mm(self) -> float:
+        return self.screw.length_mm
+
+    @property
+    def pack_quantity(self) -> int:
+        return self.screw.pack_quantity
+
+
+def drawer_front_screw_plan(
+    box_front_thickness_mm: float,
+    face_thickness_mm: float = 18.0,
+    *,
+    min_clearance_mm: float = DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM,
+) -> DrawerFrontScrewPlan:
+    """Pick the longest stocked #8 false-front screw that stays shy of the show face.
+
+    Parameters
+    ----------
+    box_front_thickness_mm:
+        Thickness of the drawer-box sub-front the screw passes through (mm).
+    face_thickness_mm:
+        Thickness of the applied false front the screw bites into (mm).
+    min_clearance_mm:
+        Minimum wood left between the screw tip and the show surface (mm).
+        Defaults to :data:`DRAWER_FRONT_SCREW_MIN_CLEARANCE_MM` (3.0 mm).
+
+    Raises
+    ------
+    ValueError
+        If any thickness is non-positive/non-finite, ``min_clearance_mm`` is
+        negative/non-finite, or no stocked #8 screw both penetrates the false
+        front (``length > box_front_thickness_mm``) and preserves
+        ``min_clearance_mm`` from the show surface.
+    """
+    box_t = float(box_front_thickness_mm)
+    face_t = float(face_thickness_mm)
+    min_clr = float(min_clearance_mm)
+    if not math.isfinite(box_t) or box_t <= 0:
+        raise ValueError(
+            f"box_front_thickness_mm must be positive finite, got {box_front_thickness_mm!r}."
+        )
+    if not math.isfinite(face_t) or face_t <= 0:
+        raise ValueError(
+            f"face_thickness_mm must be positive finite, got {face_thickness_mm!r}."
+        )
+    if not math.isfinite(min_clr) or min_clr < 0:
+        raise ValueError(
+            f"min_clearance_mm must be non-negative finite, got {min_clearance_mm!r}."
+        )
+
+    stack = box_t + face_t
+    max_length = stack - min_clr
+    candidates = [
+        s for s in STOCKED_DRAWER_FRONT_SCREWS
+        if s.length_mm <= max_length and s.length_mm > box_t
+    ]
+    if not candidates:
+        shortest = STOCKED_DRAWER_FRONT_SCREWS[0]
+        raise ValueError(
+            f"No stocked #8 false-front screw fits a {box_t:g} + {face_t:g} = "
+            f"{stack:g} mm stack with >= {min_clr:g} mm show-face clearance "
+            f"(need length in ({box_t:g}, {max_length:g}] mm; shortest stocked "
+            f"is {shortest.imperial_label} = {shortest.length_mm:g} mm)."
+        )
+    chosen = max(candidates, key=lambda s: s.length_mm)
+    return DrawerFrontScrewPlan(
+        screw=chosen,
+        box_front_thickness_mm=box_t,
+        face_thickness_mm=face_t,
+        stack_mm=round(stack, 3),
+        penetration_mm=round(chosen.length_mm - box_t, 3),
+        clearance_mm=round(stack - chosen.length_mm, 3),
+    )
+
+
 # ─── Price list ───────────────────────────────────────────────────────────────
 # List / MSRP prices in USD.  Not market prices — use as rough estimates only.
 # Keys match hardware catalog keys (SLIDES, HINGES, LEGS, PULLS) and joinery
@@ -1779,7 +1913,14 @@ PRICE_LIST: dict[str, float] = {
     "kreg-sml-c45-100":        12.00,
     "biscuit-10-100pk":         8.00,
     "dowel-8x30-50pk":          6.00,
-    "screw-8x32-panhead-100pk": 8.00,   # false-front screws
+    # False-front mounting screws (#8 pan-head / washer-head, 100-packs)
+    "screw-8x16-panhead-100pk": 7.00,   # #8 × 5/8"
+    "screw-8x19-panhead-100pk": 7.00,   # #8 × 3/4"
+    "screw-8x25-panhead-100pk": 7.50,   # #8 × 1"
+    "screw-8x32-panhead-100pk": 8.00,   # #8 × 1-1/4"
+    "screw-8x38-panhead-100pk": 8.50,   # #8 × 1-1/2"
+    "screw-8x44-panhead-100pk": 9.00,   # #8 × 1-3/4"
+    "screw-8x51-panhead-100pk": 9.50,   # #8 × 2"
 }
 
 

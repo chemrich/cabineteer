@@ -2712,49 +2712,125 @@ def joinery_lines_for_cabinet_config(
 
 
 def drawer_front_screw_lines_for_cabinet_config(
-    cab_cfg, columns_raw: list | None = None
+    cab_cfg,
+    columns_raw: list | None = None,
+    *,
+    face_thickness: float | None = None,
 ) -> list[HardwareLine]:
     """Return HardwareLines for screws that attach false fronts to drawer boxes.
 
-    Standard practice: 2 × #8 × 1-1/4" (32 mm) pan-head screws per false
-    front, driven from inside the drawer box face into the false front.
+    Standard practice: 2 × #8 pan-head / washer-head cabinet screws per false
+    front, driven from inside the drawer-box sub-front into the false front.
+    Screw length is selected per drawer from the actual ``(box_front_t, face_t)``
+    stack via :func:`cabineteer.hardware.drawer_front_screw_plan` so the tip
+    stays safely shy of the show surface. Mixed box/face thicknesses within a
+    cabinet emit separate lines whenever they resolve to different screw SKUs.
     Screws are sold in boxes of 100.
     """
-    n_drawers = 0
+    from .hardware import drawer_front_screw_plan
 
-    def _count_drawers(stack) -> int:
-        return sum(
-            1 for item in stack
-            if to_opening(item).opening_type == "drawer"
-        )
+    cab_box_t = float(getattr(cab_cfg, "drawer_box_thickness", 15.0))
+    cab_face_t = float(
+        face_thickness if face_thickness is not None
+        else getattr(cab_cfg, "face_thickness", 18.0)
+    )
+
+    # Collect (box_front_t, face_t) for every drawer opening across columns.
+    drawer_stacks: list[tuple[float, float]] = []
+
+    def _collect_drawers(stack, default_box_t: float, default_face_t: float) -> None:
+        for item in stack:
+            op = to_opening(item)
+            if op.opening_type != "drawer":
+                continue
+            item_box_t = default_box_t
+            item_face_t = default_face_t
+            # Honor optional per-opening overrides if supplied on a dict/tuple
+            # options payload or custom object.
+            opts = None
+            if isinstance(item, dict):
+                opts = item
+            elif isinstance(item, (list, tuple)) and len(item) >= 3 and isinstance(item[2], dict):
+                opts = item[2]
+            if opts is not None:
+                if opts.get("drawer_box_thickness") is not None:
+                    item_box_t = float(opts["drawer_box_thickness"])
+                if opts.get("face_thickness") is not None:
+                    item_face_t = float(opts["face_thickness"])
+            drawer_stacks.append((item_box_t, item_face_t))
 
     if columns_raw:
         for col in columns_raw:
-            stack = stack_from_column(col)
-            n_drawers += _count_drawers(stack)
+            col_box_t = float(col.get("drawer_box_thickness", cab_box_t))
+            col_face_t = float(col.get("face_thickness", cab_face_t))
+            _collect_drawers(stack_from_column(col), col_box_t, col_face_t)
     elif getattr(cab_cfg, "columns", None):
         for col in cab_cfg.columns:
-            n_drawers += _count_drawers(col.openings)
+            col_box_t = float(getattr(col, "drawer_box_thickness", cab_box_t))
+            col_face_t = float(getattr(col, "face_thickness", cab_face_t))
+            _collect_drawers(col.openings, col_box_t, col_face_t)
     else:
-        n_drawers = _count_drawers(getattr(cab_cfg, "openings", []))
+        _collect_drawers(getattr(cab_cfg, "openings", []), cab_box_t, cab_face_t)
 
-    if n_drawers == 0:
+    if not drawer_stacks:
         return []
 
-    total = n_drawers * 2  # 2 screws per false front
-    return [HardwareLine(
-        sku="screw-8x32-panhead-100pk",
-        category="fastener",
-        name='#8 × 1-1/4" Pan Head Screw (false front)',
-        brand="",
-        model_number="",
-        pieces_needed=total,
-        pack_quantity=100,
-        notes=f"2 per drawer false front × {n_drawers} drawers",
-    )]
+    # Group drawers by resolved screw SKU, preserving first-seen order.
+    # Each SKU bucket records per-(box_t, face_t) counts so mixed stacks that
+    # happen to share a screw length still report every stack honestly.
+    by_sku: dict[str, dict] = {}
+    for box_t, face_t in drawer_stacks:
+        plan = drawer_front_screw_plan(box_t, face_t)
+        bucket = by_sku.setdefault(plan.sku, {
+            "screw": plan.screw,
+            "plans": {},
+            "n_drawers": 0,
+        })
+        bucket["n_drawers"] += 1
+        key = (plan.box_front_thickness_mm, plan.face_thickness_mm)
+        entry = bucket["plans"].get(key)
+        if entry is None:
+            bucket["plans"][key] = [plan, 1]
+        else:
+            entry[1] += 1
+
+    lines: list[HardwareLine] = []
+    for sku, bucket in by_sku.items():
+        screw = bucket["screw"]
+        n_drawers = bucket["n_drawers"]
+        stack_parts = []
+        for plan, count in bucket["plans"].values():
+            prefix = f"{count}× " if len(bucket["plans"]) > 1 else ""
+            stack_parts.append(
+                f"{prefix}{plan.box_front_thickness_mm:g}+{plan.face_thickness_mm:g} mm stack "
+                f"→ {plan.penetration_mm:g} mm bite / {plan.clearance_mm:g} mm shy of show face"
+            )
+        # Semicolon-separated inside parens so consolidate_hardware_lines'
+        # ", " note-dedup treats this line's note as one atomic clause.
+        drawer_word = "drawer" if n_drawers == 1 else "drawers"
+        notes = (
+            f"(2 per false front × {n_drawers} {drawer_word}; "
+            f"{'; '.join(stack_parts)})"
+        )
+        lines.append(HardwareLine(
+            sku=sku,
+            category="fastener",
+            name=f'#8 × {screw.imperial_label} Pan Head Screw (false front)',
+            brand="",
+            model_number="",
+            pieces_needed=n_drawers * 2,
+            pack_quantity=screw.pack_quantity,
+            notes=notes,
+        ))
+    return lines
 
 
-def hardware_bom_for_cabinet_config(cab_cfg, columns_raw: list | None = None) -> list[HardwareLine]:
+def hardware_bom_for_cabinet_config(
+    cab_cfg,
+    columns_raw: list | None = None,
+    *,
+    face_thickness: float | None = None,
+) -> list[HardwareLine]:
     """Return a consolidated hardware BOM for the full cabinet.
 
     Aggregates pulls, slides, hinges, legs, joinery, and fasteners.
@@ -2766,7 +2842,8 @@ def hardware_bom_for_cabinet_config(cab_cfg, columns_raw: list | None = None) ->
     lines.extend(hinge_lines_for_cabinet_config(cab_cfg, columns_raw))
     lines.extend(leg_lines_for_cabinet_config(cab_cfg))
     lines.extend(joinery_lines_for_cabinet_config(cab_cfg, columns_raw))
-    lines.extend(drawer_front_screw_lines_for_cabinet_config(cab_cfg, columns_raw))
+    lines.extend(drawer_front_screw_lines_for_cabinet_config(
+        cab_cfg, columns_raw, face_thickness=face_thickness))
     return consolidate_hardware_lines(lines)
 
 
