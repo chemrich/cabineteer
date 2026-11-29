@@ -501,7 +501,8 @@ class TestAssemblyPartIdCollisions:
     material too — two same-outline cabinets in 18 mm vs 12 mm stock used
     to both label their maps with the last row's ID."""
 
-    def _instructions(self, tmp_path, monkeypatch, cabinets):
+    def _instructions(self, tmp_path, monkeypatch, cabinets,
+                      acknowledge=None):
         import asyncio
         import json
         from pathlib import Path
@@ -514,8 +515,10 @@ class TestAssemblyPartIdCollisions:
         loop = asyncio.get_event_loop()
         loop.run_until_complete(_tool_design_project({
             "name": "idcol", "cabinets": cabinets}))
-        res = loop.run_until_complete(_tool_generate_assembly_instructions({
-            "project_name": "idcol", "format": "html"}))
+        args = {"project_name": "idcol", "format": "html"}
+        if acknowledge:
+            args["acknowledge"] = acknowledge
+        res = loop.run_until_complete(_tool_generate_assembly_instructions(args))
         payload = json.loads(res[0].text)
         html_path = payload["files"]["html"]
         return payload, Path(html_path).read_text(encoding="utf-8")
@@ -530,7 +533,11 @@ class TestAssemblyPartIdCollisions:
                 base, side_thickness=12.0, top_thickness=12.0,
                 bottom_thickness=12.0, shelf_thickness=12.0)},
         ]
-        _, html = self._instructions(tmp_path, monkeypatch, cabinets)
+        # 12 mm sides take a 15 mm Domino face plunge -> bore_blow_through;
+        # explicitly acknowledge so this fixture can test thickness-based IDs.
+        _, html = self._instructions(
+            tmp_path, monkeypatch, cabinets,
+            acknowledge=["bore_blow_through"])
         # Both cabinets' side part IDs must appear in the doc — before the
         # fix the last-processed cabinet's ID labeled both.
         assert "S1" in html and "S2" in html
@@ -546,7 +553,10 @@ class TestAssemblyPartIdCollisions:
                      "fixed_shelf_positions": [300]},
                     {"width_mm": 434, "openings": [[684, "door"]]},
                 ]}}]
-        payload, html = self._instructions(tmp_path, monkeypatch, cabinets)
+        # Fixture intentionally mixes a cabinet-wide global shelf with columns
+        # (triggering panel_overlap) to verify global vs column shelf IDs.
+        payload, html = self._instructions(
+            tmp_path, monkeypatch, cabinets, acknowledge=["panel_overlap"])
         import re
         ids = {m for m in re.findall(r"SH\d+", html)}
         # Global 864 mm shelf and col-1 430 mm shelf are distinct cutlist

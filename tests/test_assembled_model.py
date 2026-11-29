@@ -1443,3 +1443,312 @@ def test_parse_acknowledge_validation():
         srv._parse_acknowledge([""])
     with pytest.raises(ValueError, match="non-empty strings"):
         srv._parse_acknowledge([123])
+
+
+# ─── PR 3: Assembly IR projection & generate_assembly_instructions gate ──────
+
+
+def test_build_assembly_plan_routes_through_compile_cabinet_and_matches_carcass_dims(monkeypatch):
+    """build_assembly_plan projects from AssembledCabinet, reuses pre-compiled IR,
+    preserves non-tenon ValueError, and matches carcass_panel_dims with 0 diffs."""
+    import cabineteer.assembly_diagrams as asm_diag
+    import cabineteer.model as mdl
+    from cabineteer.assembly import build_assembly_plan
+    from cabineteer.cabinet import carcass_panel_dims
+
+    calls = 0
+    real_compile = mdl.compile_cabinet
+
+    def _spy_compile(cfg, columns=None, **kw):
+        nonlocal calls
+        calls += 1
+        return real_compile(cfg, columns, **kw)
+
+    monkeypatch.setattr(mdl, "compile_cabinet", _spy_compile)
+    monkeypatch.setattr(asm_diag, "compile_cabinet", _spy_compile)
+
+    # 1. Non-tenon joinery raises ValueError without compiling.
+    dado_cfg = _base_cfg(carcass_joinery=CarcassJoinery.DADO_RABBET)
+    with pytest.raises(ValueError, match="floating-tenon"):
+        build_assembly_plan(dado_cfg)
+    assert calls == 0
+
+    # 2. Multi-column cabinet with fixed shelves, door floor, drawers, and rabbet back.
+    cfg = _base_cfg(
+        width=900.0,
+        height=760.0,
+        depth=500.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        back_capture="rabbet",
+        edge_band_mode="hardwood",
+        edge_band_thickness_mm=3.0,
+        openings=[],
+        columns=[
+            ColumnConfig(
+                width_mm=423.0,
+                openings=(
+                    to_opening([240.0, "drawer"]),
+                    to_opening([240.0, "drawer"]),
+                    to_opening([244.0, "door"]),
+                ),
+            ),
+            ColumnConfig(
+                width_mm=423.0,
+                openings=(to_opening([724.0, "open"]),),
+                fixed_shelf_positions=(360.0,),
+            ),
+        ],
+    )
+
+    plan_fresh = build_assembly_plan(cfg, cabinet_name="test_cab")
+    assert calls == 1
+
+    # Passing pre-compiled AssembledCabinet skips a second compile_cabinet call.
+    asm = real_compile(cfg)
+    plan_reused = build_assembly_plan(cfg, cabinet_name="test_cab", assembled=asm)
+    assert calls == 1
+    assert plan_reused == plan_fresh
+
+    # Panel map outlines match carcass_panel_dims finished dims with 0 diffs.
+    dims_by_kind: dict[str, list] = {}
+    for p in carcass_panel_dims(cfg):
+        dims_by_kind.setdefault(p.kind, []).append(p)
+
+    by_canon = {pm.canonical: pm for pm in plan_fresh.panels}
+    assert by_canon["side"].draw_width == pytest.approx(dims_by_kind["side"][0].width)
+    assert by_canon["side"].draw_height == pytest.approx(dims_by_kind["side"][0].length)
+    assert by_canon["bottom"].draw_width == pytest.approx(dims_by_kind["bottom"][0].length)
+    assert by_canon["bottom"].draw_height == pytest.approx(dims_by_kind["bottom"][0].width)
+    assert by_canon["top"].draw_width == pytest.approx(dims_by_kind["top"][0].length)
+    assert by_canon["top"].draw_height == pytest.approx(dims_by_kind["top"][0].width)
+    assert by_canon["column_divider"].draw_width == pytest.approx(dims_by_kind["divider"][0].width)
+    assert by_canon["column_divider"].draw_height == pytest.approx(dims_by_kind["divider"][0].length)
+    assert by_canon["shelf"].draw_width == pytest.approx(dims_by_kind["shelf"][0].length)
+    assert by_canon["shelf"].draw_height == pytest.approx(dims_by_kind["shelf"][0].width)
+    assert by_canon["floor"].draw_width == pytest.approx(dims_by_kind["floor"][0].length)
+    assert by_canon["floor"].draw_height == pytest.approx(dims_by_kind["floor"][0].width)
+
+    # Domino mortise positions match Tier 2 domino_mortise features.
+    domino_ys = tuple(sorted({
+        round((f.bbox.y0 + f.bbox.y1) / 2.0, 1)
+        for f in asm.features
+        if f.kind == "domino_mortise"
+    }))
+    assert plan_fresh.positions == domino_ys
+
+    # Drawer boxes preserve Blum back_machining matching blum_rear_notch features.
+    assert len(plan_fresh.drawer_boxes) == 2
+    assert all(b.back_machining is not None for b in plan_fresh.drawer_boxes)
+    notch_hosts = {f.host_panel_id for f in asm.features if f.kind == "blum_rear_notch"}
+    assert len(notch_hosts) == 2
+
+
+def test_generate_assembly_instructions_fail_closed_dry_run_acknowledge_and_skip(
+    monkeypatch, tmp_path
+):
+    """generate_assembly_instructions enforces fail-closed dry-fit gate, dry_run zero-write,
+    partial/full acknowledge with HTML+PDF override banners, single-compile reuse,
+    and non-tenon cabinet skip semantics."""
+    import cabineteer.assembly_diagrams as asm_diag
+    import cabineteer.model as mdl
+    import cabineteer.server as srv
+    from cabineteer.project import save_project
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # Project with 1 floating-tenon cabinet that has TWO error codes:
+    # - panel_overlap: inset door at y in [0, 18] colliding with fixed shelf at y=0
+    # - feature_collision: hinge_plate_pilot colliding with domino_mortise / shelf_pin
+    # Plus 1 dado_rabbet cabinet that must be skipped cleanly without failing the project.
+    # Let's trigger bore_blow_through (12 mm sides with 15 mm Domino plunge) AND
+    # panel_overlap (inset door + fixed shelf at y=0) on the floating-tenon cabinet.
+    proj = project_from_dict({
+        "name": "asm_gate_proj",
+        "cabinets": [
+            {
+                "name": "bad_tenon",
+                "config": {
+                    "width": 600,
+                    "height": 720,
+                    "depth": 457,
+                    "side_thickness": 12.0,
+                    "carcass_joinery": "floating_tenon",
+                    "door_hinge": "blum_clip_top_blumotion_110_inset",
+                    "openings": [[684, "door"]],
+                    "fixed_shelf_positions": [350.0],
+                },
+            },
+            {
+                "name": "legacy_dado",
+                "config": {
+                    "width": 600,
+                    "height": 720,
+                    "depth": 457,
+                    "carcass_joinery": "dado_rabbet",
+                    "openings": [[684, "door"]],
+                },
+            },
+        ],
+    })
+    save_project(proj)
+
+    compile_calls = 0
+    real_compile = srv.compile_cabinet
+
+    def _spy_compile(cfg, columns=None, **kw):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(cfg, columns, **kw)
+
+    monkeypatch.setattr(srv, "compile_cabinet", _spy_compile)
+    monkeypatch.setattr(mdl, "compile_cabinet", _spy_compile)
+    monkeypatch.setattr(asm_diag, "compile_cabinet", _spy_compile)
+
+    asm_dir = tmp_path / ".cabineteer" / "assembly"
+
+    # 1. Blocked (default dry_run=False, no acknowledge): zero files written, no dir created.
+    res_blocked = _run_coro(srv._tool_generate_assembly_instructions({
+        "project_name": "asm_gate_proj",
+        "format": "both",
+    }))
+    assert compile_calls == 2  # once per cabinet in project (no double compile)
+    data_blocked = json.loads(res_blocked[0].text)
+    assert data_blocked["blocked"] is True
+    assert data_blocked["files"] == {}
+    assert "Dry-fit check blocked assembly instruction generation" in data_blocked["error"]
+    assert any("legacy_dado" in s for s in data_blocked["skipped"])
+    assert not asm_dir.exists()
+    df_b = data_blocked["dry_fit"]
+    assert set(df_b.keys()) == _DRY_FIT_KEYS
+    assert df_b["mode"] == "enforced"
+    assert df_b["passed"] is False
+    assert df_b["blocked"] is True
+    assert set(df_b["unacknowledged_error_codes"]) == {
+        "bore_blow_through",
+        "panel_overlap",
+    }
+
+    # 2. dry_run=True: non-blocking, zero disk writes, full design & dry_fit report.
+    res_dry = _run_coro(srv._tool_generate_assembly_instructions({
+        "project_name": "asm_gate_proj",
+        "format": "both",
+        "dry_run": True,
+    }))
+    assert compile_calls == 4
+    data_dry = json.loads(res_dry[0].text)
+    assert data_dry["blocked"] is False
+    assert data_dry["dry_run"] is True
+    assert data_dry["files"] == {}
+    assert len(data_dry["designs"]) == 1
+    assert any("legacy_dado" in s for s in data_dry["skipped"])
+    assert not asm_dir.exists()
+    df_d = data_dry["dry_fit"]
+    assert df_d["mode"] == "dry_run"
+    assert df_d["passed"] is False
+    assert df_d["blocked"] is False
+    assert set(df_d["unacknowledged_error_codes"]) == {
+        "bore_blow_through",
+        "panel_overlap",
+    }
+
+    # 3. Partial acknowledge: still blocked, zero disk writes.
+    res_partial = _run_coro(srv._tool_generate_assembly_instructions({
+        "project_name": "asm_gate_proj",
+        "format": "both",
+        "acknowledge": ["panel_overlap"],
+    }))
+    assert compile_calls == 6
+    data_partial = json.loads(res_partial[0].text)
+    assert data_partial["blocked"] is True
+    assert data_partial["files"] == {}
+    assert not asm_dir.exists()
+    df_p = data_partial["dry_fit"]
+    assert df_p["blocked"] is True
+    assert df_p["acknowledged"] == ["panel_overlap"]
+    assert df_p["unacknowledged_error_codes"] == ["bore_blow_through"]
+
+    # 4. Full acknowledge: succeeds, writes HTML + PDF, stamps override banner on both.
+    res_ack = _run_coro(srv._tool_generate_assembly_instructions({
+        "project_name": "asm_gate_proj",
+        "format": "both",
+        "acknowledge": ["panel_overlap", "bore_blow_through"],
+    }))
+    assert compile_calls == 8
+    data_ack = json.loads(res_ack[0].text)
+    assert data_ack["blocked"] is False
+    assert "html" in data_ack["files"]
+    assert any("legacy_dado" in s for s in data_ack["skipped"])
+    df_a = data_ack["dry_fit"]
+    assert df_a["mode"] == "enforced"
+    assert df_a["passed"] is False
+    assert df_a["blocked"] is False
+    assert df_a["acknowledged"] == ["bore_blow_through", "panel_overlap"]
+    assert df_a["unacknowledged_error_codes"] == []
+
+    html = Path(data_ack["files"]["html"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in html
+    assert "bore_blow_through" in html
+    assert "panel_overlap" in html
+
+    if "pdf" in data_ack["files"]:
+        pdf_text = _pdf_stream_text(Path(data_ack["files"]["pdf"]).read_bytes())
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" in pdf_text
+        assert "bore_blow_through" in pdf_text
+        assert "panel_overlap" in pdf_text
+
+
+def test_generate_assembly_instructions_clean_project_no_override_banner(monkeypatch, tmp_path):
+    """Clean floating-tenon project with skipped non-tenon sibling succeeds with no override banner."""
+    import cabineteer.server as srv
+    from cabineteer.project import save_project
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    proj = project_from_dict({
+        "name": "asm_clean_proj",
+        "cabinets": [
+            {
+                "name": "clean_tenon",
+                "config": {
+                    "width": 600,
+                    "height": 720,
+                    "depth": 457,
+                    "carcass_joinery": "floating_tenon",
+                    "drawer_joinery": "drawer_lock",
+                    "drawer_corner_lip_mm": 2.0,
+                    "face_top_style": "plain",
+                    "face_bottom_style": "plain",
+                    "openings": [[133, "drawer"], [110, "drawer"], [110, "drawer"]],
+                },
+            },
+            {
+                "name": "skipped_dado",
+                "config": {
+                    "width": 600,
+                    "height": 720,
+                    "depth": 457,
+                    "carcass_joinery": "dado_rabbet",
+                    "openings": [[684, "door"]],
+                },
+            },
+        ],
+    })
+    save_project(proj)
+
+    res = _run_coro(srv._tool_generate_assembly_instructions({
+        "project_name": "asm_clean_proj",
+        "format": "both",
+    }))
+    data = json.loads(res[0].text)
+    assert data["blocked"] is False
+    assert "html" in data["files"]
+    assert any("skipped_dado" in s for s in data["skipped"])
+    assert data["dry_fit"]["passed"] is True
+    assert data["dry_fit"]["blocked"] is False
+    assert data["dry_fit"]["acknowledged"] == []
+
+    html = Path(data["files"]["html"]).read_text(encoding="utf-8")
+    assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in html
+    if "pdf" in data["files"]:
+        pdf_text = _pdf_stream_text(Path(data["files"]["pdf"]).read_bytes())
+        assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in pdf_text

@@ -3407,6 +3407,27 @@ async def list_tools() -> list[types.Tool]:
                         "default": "all",
                         "description": "Which section to render: 'all' (combined), 'carcass' only, or 'drawers' (project batch drawer boxes) only.",
                     },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "When True, build assembly plans and run virtual dry-fit "
+                            "verification without writing HTML/PDF files to disk "
+                            "(never blocks)."
+                        ),
+                    },
+                    "acknowledge": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": (
+                            "Dry-fit error codes to explicitly acknowledge and override "
+                            "(e.g. ['panel_overlap']). When all blocking error codes are "
+                            "acknowledged, assembly instruction generation proceeds and "
+                            "stamps an ACKNOWLEDGED DRY-FIT OVERRIDES warning banner onto "
+                            "generated HTML and PDF documents."
+                        ),
+                    },
                 },
             },
         ),
@@ -6900,19 +6921,23 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     if section not in ("all", "carcass", "drawers"):
         raise ValueError(
             f"section must be 'all', 'carcass', or 'drawers', got {section!r}.")
+    acknowledge = _parse_acknowledge(args.get("acknowledge"))
+    dry_run = bool(args.get("dry_run", False))
 
     # Part IDs must match the project's own cutlist. Mirror the single-project
-    # cutlist path: raw panels per cabinet → consolidate_bom per list →
-    # assign_part_ids over the same concatenation order.
+    # cutlist path: compile each cabinet once into AssembledCabinet, project
+    # raw panels → consolidate_bom per list → assign_part_ids over the same
+    # concatenation order, and reuse the compiled IR for build_assembly_plan
+    # and _run_dry_fit.
     raw_carcass: list[CutlistPanel] = []
     raw_6mm: list[CutlistPanel] = []
     raw_box: list[CutlistPanel] = []
     raw_false: list[CutlistPanel] = []
-    per_cab: list[tuple[str, object, list[CutlistPanel], list[CutlistPanel], list[CutlistPanel]]] = []
+    per_cab: list[tuple[str, object, list[CutlistPanel], list[CutlistPanel], list[CutlistPanel], AssembledCabinet]] = []
     for cname, cfg in project.resolved():
         columns_raw = _columns_dict_from_cfg(cfg)
-        c, b, x, f = _raw_panels_for_cabinet(cfg, columns_raw)
-        per_cab.append((cname, cfg, c, b, x))
+        assembled, (c, b, x, f) = _compile_and_project_cabinet(cfg, columns_raw)
+        per_cab.append((cname, cfg, c, b, x, assembled))
         raw_carcass.extend(c)
         raw_6mm.extend(b)
         raw_box.extend(x)
@@ -6941,7 +6966,8 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     plans = []
     by_signature: dict = {}
     skipped: list[str] = []
-    for cname, cfg, craw, braw, xraw in per_cab:
+    assembled_entries: list[tuple[str, str, AssembledCabinet]] = []
+    for cname, cfg, craw, braw, xraw, assembled in per_cab:
         id_map: dict[str, str] = {}
         for pl in craw:
             pid = id_lookup.get(_dims_key(pl))
@@ -6966,10 +6992,11 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
                 id_map[bname] = next(iter(pids))
         try:
             plan = build_assembly_plan(
-                cfg, cabinet_name=cname, copies=1, id_map=id_map)
+                cfg, cabinet_name=cname, copies=1, id_map=id_map,
+                assembled=assembled)
         except ValueError as exc:
             if section == "drawers":
-                boxes = build_drawer_box_plans(cfg, id_map)
+                boxes = build_drawer_box_plans(cfg, id_map, assembled=assembled)
                 if not boxes:
                     skipped.append(f"{cname}: {exc}")
                     continue
@@ -6998,6 +7025,7 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
             else:
                 skipped.append(f"{cname}: {exc}")
                 continue
+        assembled_entries.append((project.name, cname, assembled))
         sig = (
             plan.size_key, round(plan.span, 1),
             plan.corner_style,
@@ -7035,33 +7063,63 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     if section == "drawers" and not any(p.drawer_boxes for p in plans):
         return _err("No drawer boxes in this project.")
 
+    dry_fit = _run_dry_fit(
+        assembled_entries,
+        dry_run=dry_run,
+        acknowledge=acknowledge,
+    )
+    if dry_fit["blocked"]:
+        codes = dry_fit["unacknowledged_error_codes"]
+        blocked_result: dict[str, Any] = {
+            "project": project.name,
+            "section": section,
+            "blocked": True,
+            "error": (
+                f"Dry-fit check blocked assembly instruction generation "
+                f"(unacknowledged error codes: {', '.join(codes)}). "
+                f"Fix the geometry or pass acknowledge={codes!r} to override."
+            ),
+            "files": {},
+            "dry_fit": dry_fit,
+        }
+        if skipped:
+            blocked_result["skipped"] = skipped
+        return _ok(blocked_result)
+
     stem_suffix = {
         "all": "assembly",
         "carcass": "carcass_assembly",
         "drawers": "drawer_boxes",
     }[section]
-    out_dir = data_dir() / "assembly" / project.name
-    out_dir.mkdir(parents=True, exist_ok=True)
     files: dict[str, str] = {}
-    if fmt in ("html", "both"):
-        p = out_dir / f"{project.name}_{stem_suffix}.html"
-        p.write_text(
-            generate_assembly_html(plans, project.name, section=section),
-            encoding="utf-8")
-        files["html"] = str(p)
     notes: list[str] = []
-    if fmt in ("pdf", "both"):
-        try:
-            p = out_dir / f"{project.name}_{stem_suffix}.pdf"
-            p.write_bytes(
-                generate_assembly_pdf(
-                    plans, project.name, paper=paper, section=section))
-            files["pdf"] = str(p)
-        except ImportError:
-            notes.append(
-                "PDF skipped — reportlab not installed (lite mode).")
+    overrides = dry_fit["acknowledged"] or None
+    if not dry_run:
+        out_dir = data_dir() / "assembly" / project.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if fmt in ("html", "both"):
+            p = out_dir / f"{project.name}_{stem_suffix}.html"
+            p.write_text(
+                generate_assembly_html(
+                    plans, project.name, section=section,
+                    dry_fit_overrides=overrides),
+                encoding="utf-8",
+            )
+            files["html"] = str(p)
+        if fmt in ("pdf", "both"):
+            try:
+                p = out_dir / f"{project.name}_{stem_suffix}.pdf"
+                p.write_bytes(
+                    generate_assembly_pdf(
+                        plans, project.name, paper=paper, section=section,
+                        dry_fit_overrides=overrides)
+                )
+                files["pdf"] = str(p)
+            except ImportError:
+                notes.append(
+                    "PDF skipped — reportlab not installed (lite mode).")
 
-    result = {
+    result: dict[str, Any] = {
         "project": project.name,
         "section": section,
         "designs": [
@@ -7090,6 +7148,9 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
             p.dry_fit_tenons_needed for p in plans),
         "dry_fit_tenon_model": DRY_FIT_TENON_URL,
         "files": files,
+        "blocked": False,
+        **({"dry_run": True} if dry_run else {}),
+        "dry_fit": dry_fit,
     }
     if skipped:
         result["skipped"] = skipped

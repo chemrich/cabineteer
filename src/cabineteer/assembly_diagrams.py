@@ -1607,6 +1607,7 @@ def build_carcass_step_diagrams(
     id_map: Optional[dict[str, str]] = None,
     *,
     cabinet_name: str = "",
+    assembled: Optional[AssembledCabinet] = None,
 ) -> list[StepDiagram]:
     """Build topology-correct Agrawala step diagrams for one carcass.
 
@@ -1614,7 +1615,7 @@ def build_carcass_step_diagrams(
     back-capture geometries (``pocket`` full-height, ``pocket`` under-top,
     ``rabbet`` / ``half_lap``, and captive ``dado``).
     """
-    ac = compile_cabinet(cab_cfg)
+    ac = assembled if assembled is not None else compile_cabinet(cab_cfg)
     geo = back_capture_geometry(cab_cfg)
     info = _classify_carcass_panels(ac)
 
