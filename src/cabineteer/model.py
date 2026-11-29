@@ -985,6 +985,8 @@ def compile_cabinet(
     _compile_domino_mortises(
         cfg, panels, panel_by_id, n_bays, miter, features, caveats,
     )
+    _compile_shelf_pins(cfg, panel_by_id, features)
+    _compile_hinges(cfg, bays, panels, panel_by_id, n_bays, features)
 
     return AssembledCabinet(
         config_snapshot=_snapshot_config(cfg),
@@ -1196,6 +1198,204 @@ def _compile_domino_mortises(
                 _emit_horizontal_joint(p, lw, "left", ref_from_top=False)
             if rw is not None:
                 _emit_horizontal_joint(p, rw, "right", ref_from_top=False)
+
+
+def _compile_shelf_pins(
+    cfg: CabinetConfig,
+    panel_by_id: dict[str, Panel3D],
+    features: list[MachiningFeature],
+) -> None:
+    """Emit System-32 adjustable shelf-pin blind bores on outer sides."""
+    if not getattr(cfg, "adj_shelf_holes", False):
+        return
+    spacing = float(cfg.shelf_pin_spacing)
+    if spacing <= 0.0:
+        return
+
+    side_l = panel_by_id.get("side_L")
+    side_r = panel_by_id.get("side_R")
+    dia = float(cfg.shelf_pin_diameter)
+    rad = dia / 2.0
+    depth = float(cfg.shelf_pin_depth)
+    inset = float(cfg.shelf_pin_row_inset)
+    rear_ref = float(cfg.interior_depth)
+    start_z = float(cfg.shelf_pin_start_z)
+    end_z = float(cfg.shelf_pin_end_z)
+    src_ref = "System-32 5 mm shelf pin (37 mm setback, 32 mm pitch)"
+
+    rows = (("front", inset), ("rear", rear_ref - inset))
+    z = start_z
+    k = 0
+    while z <= end_z + 1e-6:
+        for row_name, y in rows:
+            meta = (
+                ("row", row_name),
+                ("diameter_mm", dia),
+                ("center_y", y),
+                ("center_z", z),
+            )
+            if side_l is not None:
+                features.append(MachiningFeature(
+                    id=f"shelf_pin_side_L_{row_name}_{k}",
+                    host_panel_id="side_L",
+                    kind="shelf_pin",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        side_l.bbox.x1 - depth, y - rad, z - rad,
+                        side_l.bbox.x1, y + rad, z + rad,
+                    ),
+                    bore_axis="-x",
+                    depth_mm=depth,
+                    min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                    min_side_wall_mm=0.0,
+                    coincident_ok_with=("hinge_plate_pilot",),
+                    sourced=True,
+                    source_ref=src_ref,
+                    meta=meta,
+                ))
+            if side_r is not None:
+                features.append(MachiningFeature(
+                    id=f"shelf_pin_side_R_{row_name}_{k}",
+                    host_panel_id="side_R",
+                    kind="shelf_pin",
+                    feature_class="blind_bore",
+                    bbox=AABB(
+                        side_r.bbox.x0, y - rad, z - rad,
+                        side_r.bbox.x0 + depth, y + rad, z + rad,
+                    ),
+                    bore_axis="+x",
+                    depth_mm=depth,
+                    min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                    min_side_wall_mm=0.0,
+                    coincident_ok_with=("hinge_plate_pilot",),
+                    sourced=True,
+                    source_ref=src_ref,
+                    meta=meta,
+                ))
+        k += 1
+        z = start_z + spacing * k
+
+
+def _compile_hinges(
+    cfg: CabinetConfig,
+    bays: list[CabinetConfig],
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    n_bays: int,
+    features: list[MachiningFeature],
+) -> None:
+    """Emit door hinge cups and paired 173L8100 System-32 mounting-plate pilots."""
+    door_panels = [p for p in panels if p.role == "door"]
+    if not door_panels:
+        return
+
+    # Count leaves per (bay, slot) to distinguish single vs pair doors.
+    leaf_counts: dict[tuple[int, int], int] = {}
+    for dp in door_panels:
+        if dp.bay is not None and dp.slot is not None:
+            key = (dp.bay, dp.slot)
+            leaf_counts[key] = leaf_counts.get(key, 0) + 1
+
+    pilot_r = HINGE_PLATE_PILOT_DIAMETER_MM / 2.0
+    pilot_d = HINGE_PLATE_PILOT_DEPTH_MM
+    half_pitch = HINGE_PLATE_PILOT_SPACING_MM / 2.0
+
+    for dp in door_panels:
+        if dp.bay is None or dp.slot is None:
+            continue
+        bay_cfg = bays[dp.bay]
+        op = bay_cfg.openings[dp.slot]
+        hinge = get_hinge(op.hinge_key or bay_cfg.door_hinge)
+        n_leaves = leaf_counts.get((dp.bay, dp.slot), 1)
+        leaf_idx = dp.leaf if dp.leaf is not None else 0
+        default_hs = op.hinge_side or cfg.door_hinge_side
+        hinge_side = door_leaf_hinge_side(leaf_idx, n_leaves, default=default_hs)
+
+        door_h = dp.bbox.z1 - dp.bbox.z0
+        door_t = dp.bbox.size[1]
+        cup_r = float(hinge.cup_diameter) / 2.0
+        cup_d = float(hinge.cup_depth)
+        cup_x = (
+            dp.bbox.x0 + float(hinge.cup_boring_distance)
+            if hinge_side == "left"
+            else dp.bbox.x1 - float(hinge.cup_boring_distance)
+        )
+        cup_src = f"Blum {hinge.part_number or hinge.name} 35 mm cup"
+
+        # Hinge-side carcass wall and System-32 setback (37 mm; + door_t for inset).
+        is_inset = dp.get_meta("inset", hinge.overlay_type == OverlayType.INSET)
+        plate_y = HINGE_PLATE_SETBACK_MM + (door_t if is_inset else 0.0)
+        plate_src = (
+            f"Blum {hinge.mounting_plate_part or '173L8100'} mounting plate "
+            f"({plate_y:g} mm System-32 setback)"
+        )
+        if hinge_side == "left":
+            wall_id = "side_L" if dp.bay == 0 else f"divider_{dp.bay - 1}"
+            wall_panel = panel_by_id.get(wall_id)
+            wall_axis: Literal["+x", "-x"] = "-x"
+        else:
+            wall_id = "side_R" if dp.bay == n_bays - 1 else f"divider_{dp.bay}"
+            wall_panel = panel_by_id.get(wall_id)
+            wall_axis = "+x"
+
+        for hi, z_local in enumerate(hinge.hinge_positions(door_h)):
+            hz = dp.bbox.z0 + float(z_local)
+            features.append(MachiningFeature(
+                id=f"hinge_cup_{dp.id}_{hi}",
+                host_panel_id=dp.id,
+                kind="hinge_cup",
+                feature_class="blind_bore",
+                bbox=AABB(
+                    cup_x - cup_r, dp.bbox.y1 - cup_d, hz - cup_r,
+                    cup_x + cup_r, dp.bbox.y1, hz + cup_r,
+                ),
+                bore_axis="-y",
+                depth_mm=cup_d,
+                min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                min_side_wall_mm=0.0,
+                sourced=True,
+                source_ref=cup_src,
+                meta=(
+                    ("hinge_index", hi),
+                    ("hinge_side", hinge_side),
+                    ("diameter_mm", float(hinge.cup_diameter)),
+                    ("center_x", cup_x),
+                    ("center_z", hz),
+                ),
+            ))
+
+            if wall_panel is not None:
+                if wall_axis == "-x":
+                    px0, px1 = wall_panel.bbox.x1 - pilot_d, wall_panel.bbox.x1
+                else:
+                    px0, px1 = wall_panel.bbox.x0, wall_panel.bbox.x0 + pilot_d
+                for p_lbl, dz in (("lo", -half_pitch), ("hi", half_pitch)):
+                    pz = hz + dz
+                    features.append(MachiningFeature(
+                        id=f"hinge_plate_{dp.id}_{hi}_{p_lbl}",
+                        host_panel_id=wall_id,
+                        kind="hinge_plate_pilot",
+                        feature_class="blind_bore",
+                        bbox=AABB(
+                            px0, plate_y - pilot_r, pz - pilot_r,
+                            px1, plate_y + pilot_r, pz + pilot_r,
+                        ),
+                        bore_axis=wall_axis,
+                        depth_mm=pilot_d,
+                        min_end_wall_mm=MIN_BLIND_BORE_END_WALL_MM,
+                        min_side_wall_mm=0.0,
+                        coincident_ok_with=("shelf_pin",),
+                        sourced=True,
+                        source_ref=plate_src,
+                        meta=(
+                            ("hinge_index", hi),
+                            ("door_id", dp.id),
+                            ("pilot_offset_z", dz),
+                            ("diameter_mm", HINGE_PLATE_PILOT_DIAMETER_MM),
+                            ("center_y", plate_y),
+                            ("center_z", pz),
+                        ),
+                    ))
 
 
 # ─── Tier 1 Virtual Dry-Fit Verifier ──────────────────────────────────────────
