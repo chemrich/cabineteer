@@ -35,9 +35,12 @@ from cabineteer.cabinet import (
 from cabineteer.joinery import CarcassJoinery, DrawerJoineryStyle
 from cabineteer.model import (
     AABB,
+    ALL_ISSUE_CODES,
     TIER1_ISSUE_CODES,
+    TIER2_ISSUE_CODES,
     AssembledCabinet,
     DryFitIssue,
+    MachiningFeature,
     Mate,
     MeasuredOverlay,
     Panel3D,
@@ -87,6 +90,19 @@ def _replace_panel(
         for p in assembled.panels
     )
     return dataclasses.replace(assembled, panels=new_panels)
+
+
+def _replace_feature(
+    assembled: AssembledCabinet,
+    feature_id: str,
+    **changes,
+) -> AssembledCabinet:
+    """Return a copy of ``assembled`` with one feature mutated via dataclasses.replace."""
+    new_feats = tuple(
+        dataclasses.replace(f, **changes) if f.id == feature_id else f
+        for f in assembled.features
+    )
+    return dataclasses.replace(assembled, features=new_feats)
 
 
 def _panel_multiset_from_ir(assembled: AssembledCabinet) -> Counter:
@@ -173,6 +189,10 @@ def test_parity_dimensional_closure_matrix(case):
         assert issues[0].code == "panel_overlap"
         assert set(issues[0].panel_ids) == {"bay0_door1_0", "bay1_door2_0"}
         assert issues[0].measured == pytest.approx(1.0)
+    elif case.id == "shelf+columns":
+        # Symmetric shelves at z=120 on an 18 mm divider emit opposing_divider_mortise warnings, 0 errors.
+        assert all(i.severity == "warning" and i.code == "opposing_divider_mortise" for i in issues)
+        assert len(issues) >= 1
     else:
         assert issues == [], f"{case.id} unexpected dry-fit issues: {issues}"
 
@@ -563,17 +583,310 @@ def test_model_dag_purity_and_lite_mode_gate():
 
 
 def test_verify_assembly_performance_under_5ms():
-    """Warm verify_assembly runs in < 5 ms per cabinet across the full matrix."""
-    compiled = [compile_cabinet(c.cfg, c.columns_raw) for c in MATRIX]
+    """Warm compile_cabinet + verify_assembly runs in < 5 ms per cabinet across the full matrix."""
     # Warm-up pass
-    for asm in compiled:
-        verify_assembly(asm)
+    for c in MATRIX:
+        verify_assembly(compile_cabinet(c.cfg, c.columns_raw))
 
     t0 = time.perf_counter()
-    for asm in compiled:
-        verify_assembly(asm)
+    for c in MATRIX:
+        verify_assembly(compile_cabinet(c.cfg, c.columns_raw))
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    per_cab_ms = elapsed_ms / len(compiled)
+    per_cab_ms = elapsed_ms / len(MATRIX)
     assert per_cab_ms < 5.0, (
-        f"verify_assembly took {per_cab_ms:.2f} ms/cab (limit 5.0 ms/cab)"
+        f"compile_cabinet + verify_assembly took {per_cab_ms:.2f} ms/cab (limit 5.0 ms/cab)"
     )
+
+
+# ─── 5. Tier 2 Reachability Manifest & Mutation Tests (PR 1b) ─────────────────
+
+
+def _trigger_feature_out_of_bounds() -> AssembledCabinet:
+    """G3: shelf pin row extends past top of a 500 mm tall cabinet."""
+    return compile_cabinet(_base_cfg(
+        height=500.0,
+        openings=[(464.0, "open")],
+        adj_shelf_holes=True,
+        shelf_pin_start_z=80.0,
+        shelf_pin_end_z=640.0,
+    ))
+
+
+def _trigger_bore_blow_through() -> AssembledCabinet:
+    """#101: #8 x 1-1/4" (31.75 mm) false-front screw pokes through 12 + 18 = 30 mm stack."""
+    asm = compile_cabinet(_base_cfg())
+    ff = next(f for f in asm.features if f.kind == "false_front_screw")
+    # 31.75 mm screw through 12 mm box front penetrates 19.75 mm into 18 mm face -> -1.75 mm wall
+    pen = 31.75 - 12.0
+    bad_bb = AABB(ff.bbox.x0, ff.bbox.y1 - pen, ff.bbox.z0, ff.bbox.x1, ff.bbox.y1, ff.bbox.z1)
+    return _replace_feature(asm, ff.id, bbox=bad_bb, depth_mm=pen)
+
+
+def _trigger_edge_mortise_thin_wall() -> AssembledCabinet:
+    """Wide 14 mm Domino edge mortise in an 18 mm bottom leaves < 2 mm side wall."""
+    asm = compile_cabinet(_base_cfg())
+    edge = next(
+        f for f in asm.features
+        if f.kind == "domino_mortise" and f.get_meta("mortise_role") == "edge"
+    )
+    # Expand Z slot to [0.5, 17.5] inside 18 mm bottom -> 0.5 mm side wall (< 2.0 mm).
+    bad_bb = AABB(edge.bbox.x0, edge.bbox.y0, 0.5, edge.bbox.x1, edge.bbox.y1, 17.5)
+    return _replace_feature(asm, edge.id, bbox=bad_bb)
+
+
+def _trigger_tenon_exceeds_mortises() -> AssembledCabinet:
+    """D14: 40 mm tenon in two 15 mm mortises (15 + 15 = 30 < 40 mm)."""
+    asm = compile_cabinet(_base_cfg())
+    edge = next(
+        f for f in asm.features
+        if f.kind == "domino_mortise" and f.get_meta("mortise_role") == "edge"
+    )
+    new_meta = tuple(
+        ("tenon_length", 40.0) if k == "tenon_length" else (k, v)
+        for k, v in edge.meta
+    )
+    return _replace_feature(asm, edge.id, meta=new_meta)
+
+
+def _trigger_pull_screw_reach() -> AssembledCabinet:
+    """Short 1" (25.4 mm) pull screw across 18 + 12 = 30 mm drawer stack cannot reach pull."""
+    asm = compile_cabinet(_base_cfg(drawer_pull="topknobs-blk-128"))
+    ps = next(f for f in asm.features if f.kind == "pull_screw")
+    new_meta = tuple(
+        ("screw_length_mm", 25.4) if k == "screw_length_mm" else (k, v)
+        for k, v in ps.meta
+    )
+    return _replace_feature(asm, ps.id, depth_mm=25.4, meta=new_meta)
+
+
+def _trigger_pull_screw_bottom_out() -> AssembledCabinet:
+    """Long pull screw engagement exceeds pull's tapped thread_depth_mm."""
+    asm = compile_cabinet(_base_cfg(drawer_pull="topknobs-blk-128"))
+    ps = next(f for f in asm.features if f.kind == "pull_screw")
+    new_meta = tuple(
+        ("thread_depth_mm", 6.0) if k == "thread_depth_mm"
+        else ("screw_length_mm", 44.45) if k == "screw_length_mm"
+        else (k, v)
+        for k, v in ps.meta
+    )
+    return _replace_feature(asm, ps.id, depth_mm=44.45, meta=new_meta)
+
+
+def _trigger_opposing_divider_mortise() -> AssembledCabinet:
+    """Symmetric shelves on an 18 mm interior divider leave 18 - 15 - 15 = -12 mm core wall."""
+    cfg = _base_cfg(
+        width=800.0,
+        openings=[],
+        columns=[
+            ColumnConfig(
+                width_mm=373.0,
+                openings=(to_opening([684.0, "open"]),),
+                fixed_shelf_positions=(300.0,),
+            ),
+            ColumnConfig(
+                width_mm=373.0,
+                openings=(to_opening([684.0, "open"]),),
+                fixed_shelf_positions=(300.0,),
+            ),
+        ],
+    )
+    return compile_cabinet(cfg)
+
+
+def _trigger_shelf_pin_obstruction() -> AssembledCabinet:
+    """Shelf pins drilled through a drawer runner zone and under a fixed shelf."""
+    return compile_cabinet(_base_cfg(
+        height=690.0,
+        depth=600.0,
+        openings=[(551.0, "door_pair"), (103.0, "drawer")],
+        fixed_shelf_positions=[285.0],
+        adj_shelf_holes=True,
+        shelf_pin_start_z=80.0,
+        shelf_pin_end_z=640.0,
+    ))
+
+
+def _trigger_feature_collision() -> AssembledCabinet:
+    """Pull bore colliding with a door's 35 mm hinge cup."""
+    asm = compile_cabinet(_base_cfg(
+        openings=[(684.0, "door")],
+        door_pull="topknobs-blk-128",
+    ))
+    cup = next(f for f in asm.features if f.kind == "hinge_cup")
+    pb = next(f for f in asm.features if f.kind == "pull_bore")
+    # Move pull bore dead into the hinge cup's center.
+    cx = (cup.bbox.x0 + cup.bbox.x1) * 0.5
+    cz = (cup.bbox.z0 + cup.bbox.z1) * 0.5
+    bad_bb = AABB(cx - 2.5, pb.bbox.y0, cz - 2.5, cx + 2.5, pb.bbox.y1, cz + 2.5)
+    return _replace_feature(asm, pb.id, bbox=bad_bb)
+
+
+TIER2_TRIGGERS = {
+    "feature_out_of_bounds": _trigger_feature_out_of_bounds,
+    "bore_blow_through": _trigger_bore_blow_through,
+    "edge_mortise_thin_wall": _trigger_edge_mortise_thin_wall,
+    "tenon_exceeds_mortises": _trigger_tenon_exceeds_mortises,
+    "pull_screw_reach": _trigger_pull_screw_reach,
+    "pull_screw_bottom_out": _trigger_pull_screw_bottom_out,
+    "opposing_divider_mortise": _trigger_opposing_divider_mortise,
+    "shelf_pin_obstruction": _trigger_shelf_pin_obstruction,
+    "feature_collision": _trigger_feature_collision,
+}
+
+ALL_TRIGGERS = {**TIER1_TRIGGERS, **TIER2_TRIGGERS}
+
+
+def test_all_issue_codes_reachability_manifest_complete():
+    """Every code in ALL_ISSUE_CODES (Tier 1 + Tier 2) has a trigger in ALL_TRIGGERS."""
+    assert ALL_ISSUE_CODES == (TIER1_ISSUE_CODES | TIER2_ISSUE_CODES)
+    assert set(TIER2_TRIGGERS.keys()) == TIER2_ISSUE_CODES
+    assert set(ALL_TRIGGERS.keys()) == ALL_ISSUE_CODES
+
+
+@pytest.mark.parametrize("code", sorted(TIER2_ISSUE_CODES))
+def test_tier2_code_is_reachable(code):
+    """Every registered Tier 2 issue code fires on its minimal trigger input."""
+    asm = TIER2_TRIGGERS[code]()
+    issues = verify_assembly(asm)
+    codes = {i.code for i in issues}
+    assert code in codes, f"Expected '{code}' in {codes}; issues={issues}"
+
+
+def test_mutation_101_false_front_screw_blow_through():
+    """#101: #8 x 1-1/4" screw on 12 mm box + 18 mm face triggers bore_blow_through error."""
+    asm = _trigger_bore_blow_through()
+    issues = [i for i in verify_assembly(asm) if i.code == "bore_blow_through"]
+    assert len(issues) == 1
+    assert issues[0].severity == "error"
+    assert issues[0].measured is not None and issues[0].measured < 0.0
+    assert issues[0].limit == pytest.approx(3.0)
+
+
+def test_mutation_kapex_center_shelf_pin_obstructions():
+    """kapex_center: shelf pins z=592/624 in drawer zone and z=304 under shelf 285-303 are warnings."""
+    asm = _trigger_shelf_pin_obstruction()
+    issues = verify_assembly(asm)
+    obs = [i for i in issues if i.code == "shelf_pin_obstruction"]
+    assert obs, "Expected shelf_pin_obstruction warnings"
+    assert all(i.severity == "warning" for i in obs)
+    # Pin z=304 overlaps fixed shelf 285..303; pins z=592 & z=624 fall in drawer runner envelope.
+    msgs = "\n".join(i.message for i in obs)
+    assert "304.0" in msgs
+    assert "592.0" in msgs
+    assert "624.0" in msgs
+    # Runner-envelope obstructions carry unsourced=True because slide screw coords are unsourced.
+    runner_obs = [i for i in obs if "runner envelope" in i.message]
+    assert runner_obs and all(i.unsourced for i in runner_obs)
+
+
+def test_mutation_g3_shelf_pin_exits_short_cabinet_top():
+    """G3: shelf pin above top of short cabinet triggers feature_out_of_bounds error."""
+    asm = _trigger_feature_out_of_bounds()
+    oob = [i for i in verify_assembly(asm) if i.code == "feature_out_of_bounds"]
+    assert len(oob) >= 1
+    assert all(i.severity == "error" for i in oob)
+    assert any("shelf_pin" in i.message for i in oob)
+
+
+def test_mutation_d14_tenon_exceeds_mortises():
+    """D14: tenon longer than combined mortise depths triggers tenon_exceeds_mortises error."""
+    asm = _trigger_tenon_exceeds_mortises()
+    d14 = [i for i in verify_assembly(asm) if i.code == "tenon_exceeds_mortises"]
+    assert len(d14) == 1
+    assert d14[0].severity == "error"
+    assert d14[0].measured == pytest.approx(30.0)
+    assert d14[0].limit == pytest.approx(40.0)
+
+
+def test_mutation_edge_mortise_thin_side_wall():
+    """Edge mortise leaving < 2 mm side wall triggers edge_mortise_thin_wall error."""
+    asm = _trigger_edge_mortise_thin_wall()
+    thin = [i for i in verify_assembly(asm) if i.code == "edge_mortise_thin_wall"]
+    assert len(thin) == 1
+    assert thin[0].severity == "error"
+    assert thin[0].measured == pytest.approx(0.5)
+    assert thin[0].limit == pytest.approx(2.0)
+
+
+def test_mutation_opposing_divider_mortise_is_warning_not_error():
+    """Charlie's decision #1: opposing 18 mm divider mortises emit warning, never error."""
+    asm = _trigger_opposing_divider_mortise()
+    issues = verify_assembly(asm)
+    opp = [i for i in issues if i.code == "opposing_divider_mortise"]
+    assert len(opp) >= 2
+    assert all(i.severity == "warning" for i in opp)
+    assert all(i.severity != "error" for i in issues)
+
+
+def test_system32_hinge_plate_coincident_with_shelf_pin_passes_and_partial_overlap_errors():
+    """Exact System-32 coincidence (<= 0.5 mm) passes; partial overlap triggers feature_collision."""
+    # On height=716, door spans z=18..698 (door_h=680, hinge span=480 = 15*32 mm).
+    # Plate pilots land at z=102, 134 and z=582, 614 (all at y=37 mm).
+    # Starting shelf pins at z=102 (102 + 32*k) coincides with ALL 4 pilots within 0.0 mm!
+    cfg_aligned = _base_cfg(
+        height=716.0,
+        openings=[(680.0, "door")],
+        adj_shelf_holes=True,
+        shelf_pin_start_z=102.0,
+        shelf_pin_end_z=620.0,
+    )
+    asm_ok = compile_cabinet(cfg_aligned)
+    assert verify_assembly(asm_ok) == []
+
+    # Shift shelf pin start by 3 mm (z=105): pilots at 102/134/582/614 partially overlap pins!
+    cfg_partial = _base_cfg(
+        height=716.0,
+        openings=[(680.0, "door")],
+        adj_shelf_holes=True,
+        shelf_pin_start_z=105.0,
+        shelf_pin_end_z=620.0,
+    )
+    asm_bad = compile_cabinet(cfg_partial)
+    collisions = [i for i in verify_assembly(asm_bad) if i.code == "feature_collision"]
+    assert len(collisions) == 4
+    assert all(i.severity == "error" for i in collisions)
+
+
+def test_mutation_off_face_pull_bore():
+    """Off-face pull bore triggers feature_out_of_bounds error."""
+    asm = compile_cabinet(_base_cfg(drawer_pull="topknobs-blk-128"))
+    pb = next(f for f in asm.features if f.kind == "pull_bore")
+    # Shift pull bore past the right edge of its host face.
+    host = asm.panel_by_id(pb.host_panel_id)
+    assert host is not None
+    bad_bb = AABB(
+        host.bbox.x1 + 5.0, pb.bbox.y0, pb.bbox.z0,
+        host.bbox.x1 + 10.0, pb.bbox.y1, pb.bbox.z1,
+    )
+    asm_bad = _replace_feature(asm, pb.id, bbox=bad_bb)
+    oob = [
+        i for i in verify_assembly(asm_bad)
+        if i.code == "feature_out_of_bounds" and pb.id in i.feature_ids
+    ]
+    assert len(oob) == 1
+    assert oob[0].severity == "error"
+
+
+def test_tier2_domino_sizing_and_blum_notches_metadata():
+    """Domino sizing uses carcass_domino_size_for_thickness (5x30 on 18 mm) and Blum notches are sourced."""
+    # Even though CabinetConfig.domino_spec defaults to 8x40, 18 mm stock must use 5x30!
+    asm = compile_cabinet(_base_cfg(side_thickness=18.0))
+    doms = [f for f in asm.features if f.kind == "domino_mortise"]
+    assert doms and all(f.get_meta("domino_size") == "5x30" for f in doms)
+
+    # Non-floating-tenon joinery emits zero Domino mortises.
+    asm_dado = compile_cabinet(_base_cfg(carcass_joinery=CarcassJoinery.DADO_RABBET))
+    assert not any(f.kind == "domino_mortise" for f in asm_dado.features)
+
+    # Mitered cabinet skips exterior corner mortises and records a caveat.
+    asm_miter = compile_cabinet(_base_cfg(carcass_corner_style="miter"))
+    assert not any(f.kind == "domino_mortise" for f in asm_miter.features)
+    assert any("Mitered" in c for c in asm_miter.caveats)
+
+    # Blum 563H emits 2 sourced rear notches per drawer + unsourced runner envelopes.
+    notches = [f for f in asm.features if f.kind == "blum_rear_notch"]
+    assert len(notches) == 6  # 3 drawers x 2 notches
+    assert all(f.sourced and f.source_ref == "Blum INST-TDM563H-563 05.16 p2" for f in notches)
+    envs = [f for f in asm.features if f.kind == "runner_envelope"]
+    assert len(envs) == 6  # 3 drawers x 2 walls
+    assert all(not f.sourced for f in envs)
