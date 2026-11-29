@@ -988,6 +988,7 @@ def compile_cabinet(
     _compile_shelf_pins(cfg, panel_by_id, features)
     _compile_hinges(cfg, bays, panels, panel_by_id, n_bays, features)
     _compile_pulls_and_fasteners(cfg, bays, panels, panel_by_id, features)
+    _compile_drawer_machining_and_runners(panels, panel_by_id, n_bays, features)
 
     return AssembledCabinet(
         config_snapshot=_snapshot_config(cfg),
@@ -1610,6 +1611,126 @@ def _compile_pulls_and_fasteners(
                         ("center_z", sz),
                     ),
                 ))
+
+
+def _compile_drawer_machining_and_runners(
+    panels: list[Panel3D],
+    panel_by_id: dict[str, Panel3D],
+    n_bays: int,
+    features: list[MachiningFeature],
+) -> None:
+    """Emit Blum rear notches (cutaways) and runner clearance envelopes."""
+    t_env = RUNNER_ENVELOPE_THICKNESS_MM
+    for p in panels:
+        if p.canonical != "drawer_box_side" or p.leaf != 0:
+            continue
+        if p.bay is None or p.slot is None:
+            continue
+        slide_key = p.get_meta("slide_key")
+        if not slide_key:
+            continue
+        slide = get_slide(slide_key)
+        prefix = f"bay{p.bay}_slot{p.slot}"
+
+        # 1. Blum rear notches on drawer_box_back (when slide.back_machining is set)
+        if slide.back_machining is not None:
+            bk = panel_by_id.get(f"{prefix}_drawer_back")
+            if bk is not None:
+                bm = slide.back_machining
+                nw = float(bm.notch_min_width_mm)
+                nh = float(bm.notch_height_mm)
+                bk_t = bk.bbox.size[1]
+                notch_src = "Blum INST-TDM563H-563 05.16 p2"
+                for side_lbl, nx0, nx1 in (
+                    ("L", bk.bbox.x0, bk.bbox.x0 + nw),
+                    ("R", bk.bbox.x1 - nw, bk.bbox.x1),
+                ):
+                    features.append(MachiningFeature(
+                        id=f"blum_rear_notch_{prefix}_{side_lbl}",
+                        host_panel_id=bk.id,
+                        kind="blum_rear_notch",
+                        feature_class="cutaway",
+                        bbox=AABB(
+                            nx0, bk.bbox.y0, bk.bbox.z0,
+                            nx1, bk.bbox.y1, bk.bbox.z0 + nh,
+                        ),
+                        bore_axis="+y",
+                        depth_mm=bk_t,
+                        min_end_wall_mm=0.0,
+                        min_side_wall_mm=0.0,
+                        sourced=True,
+                        source_ref=notch_src,
+                        meta=(
+                            ("side", side_lbl),
+                            ("notch_width_mm", nw),
+                            ("notch_height_mm", nh),
+                            ("template_part", bm.template_part),
+                        ),
+                    ))
+
+        # 2. Runner clearance envelopes along the bay's left & right walls
+        #    (slide mounting-screw coordinates are unsourced -> sourced=False)
+        z0 = float(p.get_meta("opening_z0", p.bbox.z0))
+        z1 = float(p.bbox.z1)
+        y0 = float(p.bbox.y0)
+        y1 = float(p.bbox.y1)
+        lw_id = "side_L" if p.bay == 0 else f"divider_{p.bay - 1}"
+        rw_id = "side_R" if p.bay == n_bays - 1 else f"divider_{p.bay}"
+        env_src = (
+            f"{slide.name} runner clearance envelope "
+            "(slide screw coordinates unsourced)"
+        )
+        env_meta = (
+            ("slide_key", slide_key),
+            ("bay", p.bay),
+            ("slot", p.slot),
+        )
+        lw = panel_by_id.get(lw_id)
+        if lw is not None:
+            features.append(MachiningFeature(
+                id=f"runner_env_{prefix}_L",
+                host_panel_id=lw_id,
+                kind="runner_envelope",
+                feature_class="clearance_volume",
+                bbox=AABB(
+                    lw.bbox.x1 - t_env,
+                    max(y0, lw.bbox.y0),
+                    max(z0, lw.bbox.z0),
+                    lw.bbox.x1,
+                    min(y1, lw.bbox.y1),
+                    min(z1, lw.bbox.z1),
+                ),
+                bore_axis="-x",
+                depth_mm=0.0,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=0.0,
+                sourced=False,
+                source_ref=env_src,
+                meta=env_meta,
+            ))
+        rw = panel_by_id.get(rw_id)
+        if rw is not None:
+            features.append(MachiningFeature(
+                id=f"runner_env_{prefix}_R",
+                host_panel_id=rw_id,
+                kind="runner_envelope",
+                feature_class="clearance_volume",
+                bbox=AABB(
+                    rw.bbox.x0,
+                    max(y0, rw.bbox.y0),
+                    max(z0, rw.bbox.z0),
+                    rw.bbox.x0 + t_env,
+                    min(y1, rw.bbox.y1),
+                    min(z1, rw.bbox.z1),
+                ),
+                bore_axis="+x",
+                depth_mm=0.0,
+                min_end_wall_mm=0.0,
+                min_side_wall_mm=0.0,
+                sourced=False,
+                source_ref=env_src,
+                meta=env_meta,
+            ))
 
 
 # ─── Tier 1 Virtual Dry-Fit Verifier ──────────────────────────────────────────
