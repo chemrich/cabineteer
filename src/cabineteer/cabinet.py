@@ -1286,6 +1286,85 @@ def openings_span(cfg: "CabinetConfig") -> float:
     return float(cfg.interior_height) - n * float(cfg.shelf_thickness)
 
 
+@dataclass(frozen=True)
+class DrawerBoxPlacement:
+    """Resolved 3D origin and DrawerConfig for one drawer opening in a bay.
+
+    Single source of truth for where a drawer box sits inside its cabinet bay
+    (pure Python — shared by :func:`build_multi_bay_cabinet` and
+    ``model.compile_cabinet``). Uses :func:`opening_stack` so door floors
+    below a drawer are never skipped.
+    """
+    slot: int
+    x: float
+    y: float
+    z: float
+    opening_z: float
+    opening_height: float
+    drawer_config: object  # DrawerConfig (avoid circular type import)
+
+
+def drawer_box_placement(
+    bay_cfg: "CabinetConfig",
+    slot_index: int,
+    *,
+    bay_x: float = 0.0,
+) -> DrawerBoxPlacement:
+    """Compute the 3D placement and DrawerConfig for one drawer slot in a bay.
+
+    Uses :func:`opening_stack` so any door floors below ``slot_index`` are
+    accounted for in ``z``, and :func:`drawer.box_config_for_opening` so
+    cutlist, assembly doc, 3D builder, and ``AssembledCabinet`` share one
+    box specification.
+    """
+    from .drawer import box_config_for_opening
+
+    slots = opening_stack(bay_cfg)
+    if slot_index < 0 or slot_index >= len(slots):
+        raise IndexError(
+            f"slot_index {slot_index} out of range for bay with "
+            f"{len(slots)} openings"
+        )
+    slot = slots[slot_index]
+    op = slot.opening
+    if op.opening_type != "drawer":
+        raise ValueError(
+            f"slot {slot_index} is {op.opening_type!r}, not 'drawer'"
+        )
+    dcfg = box_config_for_opening(
+        bay_cfg,
+        bay_cfg.interior_width,
+        op.height_mm,
+        bay_cfg.interior_depth,
+        op,
+    )
+    dcfg.applied_face = False
+    return DrawerBoxPlacement(
+        slot=slot_index,
+        x=float(bay_x) + float(bay_cfg.side_thickness) + float(dcfg.side_gap),
+        y=float(dcfg.front_gap),
+        z=float(slot.z) + float(dcfg.slide.min_bottom_clearance),
+        opening_z=float(slot.z),
+        opening_height=float(op.height_mm),
+        drawer_config=dcfg,
+    )
+
+
+def drawer_box_placements(
+    cfg: "CabinetConfig",
+    columns: Optional[list] = None,
+) -> list[tuple[int, DrawerBoxPlacement]]:
+    """All drawer box placements across every bay: ``(bay_idx, placement)``."""
+    bays = bays_from_config(cfg, columns)
+    x_offsets, _ = bay_x_offsets(bays)
+    out: list[tuple[int, DrawerBoxPlacement]] = []
+    for bay_idx, (bay, bx) in enumerate(zip(bays, x_offsets)):
+        for slot_idx, op in enumerate(bay.openings):
+            if op.opening_type == "drawer":
+                out.append((bay_idx, drawer_box_placement(bay, slot_idx, bay_x=bx)))
+    return out
+
+
 def bays_from_config(
     cfg: "CabinetConfig",
     columns: Optional[list] = None,
@@ -2649,39 +2728,20 @@ def build_multi_bay_cabinet(
             if not cfg.openings:
                 continue
 
-            z = cfg.bottom_thickness  # drawers sit above the bottom panel
-
             for drw_idx, op in enumerate(cfg.openings):
-                opening_h = op.height_mm
-                if op.opening_type == "drawer":
-                    dcfg = DrawerConfig(
-                        opening_width=cfg.interior_width,
-                        opening_height=opening_h,
-                        opening_depth=cfg.interior_depth,
-                        slide_key=op.slide_key or cfg.drawer_slide,
-                        applied_face=False,  # faces handled below
-                        joinery_style=cfg.drawer_joinery,
-                        corner_lip_mm=cfg.drawer_corner_lip_mm,
-                        side_thickness=cfg.drawer_box_thickness,
-                        front_back_thickness=cfg.drawer_box_thickness,
-                        bottom_thickness=op.bottom_thickness,
-                    )
-                    try:
-                        drw_assy, drw_parts = build_drawer(
-                            dcfg, include_manga=include_manga)
-                    except ValueError as e:
-                        raise ValueError(
-                            f"bay{bay_idx}_drawer{drw_idx}: {e}") from None
+                if op.opening_type != "drawer":
+                    continue
+                pl = drawer_box_placement(cfg, drw_idx, bay_x=bx)
+                try:
+                    drw_assy, drw_parts = build_drawer(
+                        pl.drawer_config, include_manga=include_manga)
+                except ValueError as e:
+                    raise ValueError(
+                        f"bay{bay_idx}_drawer{drw_idx}: {e}") from None
 
-                    drw_x = bx + cfg.side_thickness + dcfg.side_gap
-                    drw_y = dcfg.front_gap
-                    drw_z = z + dcfg.slide.min_bottom_clearance
-
-                    assy.add(drw_assy, name=f"bay{bay_idx}_drawer{drw_idx}",
-                             loc=cq.Location((drw_x, drw_y, drw_z)),
-                             color=drawer_colour)
-
-                z += opening_h
+                assy.add(drw_assy, name=f"bay{bay_idx}_drawer{drw_idx}",
+                         loc=cq.Location((pl.x, pl.y, pl.z)),
+                         color=drawer_colour)
 
     # ── Drawer faces ───────────────────────────────────────────────────────────
     # Dimensions and positions come from face_layout(); this block only

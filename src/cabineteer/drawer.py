@@ -655,40 +655,20 @@ def drawers_from_cabinet_config(cab_cfg: CabinetConfig) -> list[tuple["cq.Assemb
     Returns:
         List of (drawer_assembly, parts, z_position) tuples.
     """
+    from .cabinet import drawer_box_placement
+
     if not cab_cfg.openings:
         return []
 
     drawers = []
-    # Start stacking from the bottom panel
-    current_z = cab_cfg.bottom_thickness
-
-    for op in cab_cfg.openings:
-        opening_height = op.height_mm
-        if op.opening_type == "drawer":
-            dcfg = DrawerConfig(
-                opening_width=cab_cfg.interior_width,
-                opening_height=opening_height,
-                opening_depth=cab_cfg.interior_depth,
-                slide_key=op.slide_key or cab_cfg.drawer_slide,
-                pull_key=op.pull_key or cab_cfg.drawer_pull,
-                joinery_style=cab_cfg.drawer_joinery,
-                side_thickness=cab_cfg.drawer_box_thickness,
-                front_back_thickness=cab_cfg.drawer_box_thickness,
-                bottom_thickness=op.bottom_thickness,
-                applied_face=False,  # faces handled by the caller / face stack
-            )
-            drawer_assy, drawer_parts = build_drawer(dcfg)
-
-            # Position within cabinet: centered in opening with slide clearance,
-            # lifted by the slide's minimum bottom clearance (matches
-            # build_multi_bay_cabinet's drawer placement).
-            drawer_x = cab_cfg.side_thickness + dcfg.side_gap
-            drawer_y = dcfg.front_gap
-            drawer_z = current_z + dcfg.slide.min_bottom_clearance
-
-            drawers.append((drawer_assy, drawer_parts, drawer_z))
-
-        current_z += opening_height
+    for idx, op in enumerate(cab_cfg.openings):
+        if op.opening_type != "drawer":
+            continue
+        pl = drawer_box_placement(cab_cfg, idx, bay_x=0.0)
+        dcfg = pl.drawer_config
+        dcfg.pull_key = op.pull_key or cab_cfg.drawer_pull
+        drawer_assy, drawer_parts = build_drawer(dcfg)
+        drawers.append((drawer_assy, drawer_parts, pl.z))
 
     return drawers
 
