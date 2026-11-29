@@ -315,8 +315,10 @@ class TestSelfSufficientMapsAndMirrorDedup:
         n_all = len(re.findall(rb"/Type\s*/Page\b", pdf_all))
         n_car = len(re.findall(rb"/Type\s*/Page\b", pdf_car))
         n_drw = len(re.findall(rb"/Type\s*/Page\b", pdf_drw))
-        assert n_all <= 12, f"Expected <= 12 pages for kapex_all, got {n_all}"
-        assert n_car <= 10, f"Expected <= 10 pages for kapex_carcass, got {n_car}"
+        # C1 separates Bottom (TOP FACE UP) & Top (UNDERSIDE UP, flipped) and
+        # C2 emits handed Left/Right side cards for kapex_center -> <= 14 all / <= 12 carcass.
+        assert n_all <= 14, f"Expected <= 14 pages for kapex_all, got {n_all}"
+        assert n_car <= 12, f"Expected <= 12 pages for kapex_carcass, got {n_car}"
         assert n_drw <= 3, f"Expected <= 3 pages for kapex_drawers, got {n_drw}"
         # _pdf_safe converts all non-WinAnsi symbols cleanly.
         assert _pdf_safe("L↔R → ≥ 10 ☐ ● ○") == "L<->R -> >= 10 [ ] * o"
@@ -390,7 +392,19 @@ class TestSectionsServerAndCli:
         assert p_car["section"] == "carcass"
         assert p_car["files"]["html"].endswith("sec_test_carcass_assembly.html")
 
-        # section="drawers" -> _drawer_boxes.html with cutlist box part IDs (DS/DF/DB)
+        # section="drawers" -> _drawer_boxes.html with exact cutlist DB<n> parity
+        import csv
+        from cabineteer.server import _tool_generate_project_cutlist
+        res_cut = _run(_tool_generate_project_cutlist({
+            "project_name": "sec_test"}))
+        cut_payload = json.loads(res_cut[0].text)
+        with Path(cut_payload["files"]["csv"]).open(encoding="utf-8", newline="") as f:
+            expected_db_ids = sorted({
+                row["ID"] for row in csv.DictReader(f)
+                if str(row.get("ID", "")).startswith("DB")
+            })
+        assert expected_db_ids, "Expected DB<n> drawer-box part IDs in cutlist CSV"
+
         res_drw = _run(_tool_generate_assembly_instructions({
             "project_name": "sec_test", "format": "html", "section": "drawers"}))
         p_drw = json.loads(res_drw[0].text)
@@ -398,7 +412,8 @@ class TestSectionsServerAndCli:
         assert p_drw["files"]["html"].endswith("sec_test_drawer_boxes.html")
         drw_html = Path(p_drw["files"]["html"]).read_text(encoding="utf-8")
         assert "5 total" in drw_html
-        assert re.search(r"D[SFB]\d+|BB\d+", drw_html), "Expected drawer-box cutlist part IDs"
+        found_db_ids = sorted(set(re.findall(r"DB\d+", drw_html)))
+        assert found_db_ids == expected_db_ids
 
     def test_server_box_part_ids_distinguish_heights_and_bottom_thicknesses(
         self, tmp_path, monkeypatch
@@ -493,11 +508,13 @@ class TestOperationGroupedMortising:
         assert [r["ref_face"] for r in sched] == ["OUTSIDE", "OUTSIDE", "UNDERSIDE"]
 
         # Only `side` has face rows; bottom/top/shelf are edge-only and get NO face card.
+        # Because `side` carries a mid-panel shelf row, C2 emits TWO handed side cards (L + R).
         cards, reused = _group_face_mortise_cards(plan, {})
         assert reused == {}
-        assert len(cards) == 1
-        assert cards[0]["pm"].canonical == "side"
-        assert cards[0]["diagram"] is not None
+        assert len(cards) == 2
+        assert [c["side_hand"] for c in cards] == ["left", "right"]
+        assert all(c["pm"].canonical == "side" for c in cards)
+        assert all(c["diagram"] is not None for c in cards)
 
         html = generate_assembly_html([plan], "center_test")
         assert "Pass 1 — Edge mortising" in html
@@ -505,29 +522,30 @@ class TestOperationGroupedMortising:
         for pid in ("S1", "B1", "T1", "SH1"):
             assert pid in html
 
-    def test_identical_bottom_and_top_combine_into_one_paired_3d_card(self):
+    def test_bottom_and_top_stay_separate_handed_cards_never_paired(self):
         from cabineteer.assembly import _can_pair_bottom_top, _group_face_mortise_cards
 
         left, _center, right = _kapex_plans()
         l_bot = next(p for p in left.panels if p.canonical == "bottom")
         l_top = next(p for p in left.panels if p.canonical == "top")
-        assert _can_pair_bottom_top(l_bot, l_top) is True
+        # C1: bottom (TOP FACE UP) and top (UNDERSIDE UP, flipped) must NEVER pair!
+        assert _can_pair_bottom_top(l_bot, l_top) is False
 
         seen: dict = {}
         l_cards, l_reused = _group_face_mortise_cards(left, seen)
         assert l_reused == {}
-        # 1 paired bottom+top + 1 side = 2 cards (column divider is edge-only!)
-        assert len(l_cards) == 2
-        paired = next(c for c in l_cards if c["paired_pm"] is not None)
-        assert "TOP FACE UP" in paired["bench_face_label"]
-        assert "UNDERSIDE UP" in paired["bench_face_label"]
-        assert paired["is_wide"] is True
+        # Separate bottom + separate top + 1 plain end-flush side = 3 cards.
+        assert len(l_cards) == 3
+        assert all(c["paired_pm"] is None for c in l_cards)
+        assert {c["canonical"] for c in l_cards} == {"bottom", "top", "side"}
 
-        # right_bench reuses side from left_bench and emits ONE paired bottom+top card.
+        # right_bench reuses plain end-flush side from left_bench and emits
+        # TWO separate cards (bottom + top) with zero pairing.
         r_cards, r_reused = _group_face_mortise_cards(right, seen, mirror_pair=True)
         assert "left_bench" in r_reused
-        assert len(r_cards) == 1
-        assert r_cards[0]["paired_pm"] is not None
+        assert len(r_cards) == 2
+        assert {c["canonical"] for c in r_cards} == {"bottom", "top"}
+        assert all(c["paired_pm"] is None for c in r_cards)
 
     def test_differing_under_top_pocket_keeps_bottom_and_top_separate(self):
         from cabineteer.assembly import _can_pair_bottom_top, _group_face_mortise_cards
@@ -589,3 +607,460 @@ class TestOperationGroupedMortising:
         assert "flush, no math" in html
         assert "LEFT-face layout line" in html
         assert "10 mm in BOTH parts" in html
+
+
+class TestPR109ReviewRegressions:
+    """Comprehensive regression suite covering C1-C3, M1-M9, and Minor/Nit fixes."""
+
+    @staticmethod
+    def _run(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    def test_c2_handed_left_and_right_side_cards_for_asymmetric_shelves(self):
+        from cabineteer.assembly import _group_face_mortise_cards
+
+        cfg = CabinetConfig(
+            width=1200, height=800, depth=450,
+            back_capture="rabbet",
+            columns=[
+                ColumnConfig(width_mm=350, openings=(
+                    OpeningConfig(height_mm=200, opening_type="drawer"),
+                    OpeningConfig(height_mm=564, opening_type="door"),
+                )),
+                ColumnConfig(width_mm=400, openings=(), fixed_shelf_positions=(400.0,)),
+                ColumnConfig(width_mm=378, openings=(), fixed_shelf_positions=(320.0,)),
+            ],
+        )
+        plan = build_assembly_plan(cfg, "asym_cab")
+        cards, _ = _group_face_mortise_cards(plan, {})
+        side_cards = [c for c in cards if c["canonical"] == "side"]
+        assert len(side_cards) == 2
+        left_card = next(c for c in side_cards if c["side_hand"] == "left")
+        right_card = next(c for c in side_cards if c["side_hand"] == "right")
+        assert "Left side · INNER UP" in left_card["bench_face_label"]
+        assert "Right side · INNER UP" in right_card["bench_face_label"]
+        # Left side sees col 1 door floor, NOT col 3 shelf; right side sees col 3 shelf, NOT col 1 floor.
+        left_specs = " ".join(left_card["specs"])
+        right_specs = " ".join(right_card["specs"])
+        assert "col 1 door floor" in left_specs
+        assert "col 3 shelf" not in left_specs
+        assert "col 3 shelf" in right_specs
+        assert "col 1 door floor" not in right_specs
+        # Machined rabbet back records engagement for stopped side hatch.
+        assert plan.back_capture_engagement == pytest.approx(6.0)
+
+    def test_c3_server_by_signature_never_collapses_distinct_cabinets(
+        self, tmp_path, monkeypatch
+    ):
+        from cabineteer import project as pmod
+        from cabineteer.server import (
+            _tool_design_project,
+            _tool_generate_assembly_instructions,
+        )
+
+        monkeypatch.setattr(pmod, "project_dir", lambda: tmp_path / "proj")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        base = {
+            "width": 600, "height": 760, "depth": 500,
+            "carcass_joinery": "floating_tenon",
+            "drawer_config": [[362, "drawer"], [362, "drawer"]],
+        }
+        cases = [
+            ("prefinished", {**base, "drawer_box_prefinished": False},
+             {**base, "drawer_box_prefinished": True}),
+            ("drawer_joinery", {**base, "drawer_joinery": "qqq"},
+             {**base, "drawer_joinery": "half_lap"}),
+            ("edge_band", {**base, "edge_band_mode": "none"},
+             {**base, "edge_band_mode": "hardwood", "edge_band_thickness_mm": 3.2}),
+            ("top_thick", {**base, "top_thickness": 18.0},
+             {**base, "top_thickness": 15.0}),
+            ("back_cap", {**base, "back_capture": "rabbet", "back_thickness": 12.0},
+             {**base, "back_capture": "half_lap", "back_thickness": 12.0}),
+        ]
+        for tag, cfg_a, cfg_b in cases:
+            pname = f"sig_{tag}"
+            self._run(_tool_design_project({
+                "name": pname,
+                "cabinets": [
+                    {"name": "cab_a", "config": cfg_a},
+                    {"name": "cab_b", "config": cfg_b},
+                ],
+            }))
+            res = self._run(_tool_generate_assembly_instructions({
+                "project_name": pname, "format": "html", "section": "all"}))
+            payload = json.loads(res[0].text)
+            assert len(payload["designs"]) == 2, (
+                f"{tag}: distinct cabinets wrongly collapsed into {payload['designs']}"
+            )
+
+        # Identical cabinets STILL collapse cleanly to copies=2.
+        self._run(_tool_design_project({
+            "name": "sig_identical",
+            "cabinets": [
+                {"name": "cab_1", "config": base},
+                {"name": "cab_2", "config": base},
+            ],
+        }))
+        res_id = self._run(_tool_generate_assembly_instructions({
+            "project_name": "sig_identical", "format": "html", "section": "all"}))
+        p_id = json.loads(res_id[0].text)
+        assert len(p_id["designs"]) == 1
+        assert p_id["designs"][0]["copies"] == 2
+
+    def test_m1_mixed_drawer_box_joinery_lips_prefinished_and_inside_filter(self):
+        from cabineteer.assembly import (
+            _box_table_caption,
+            _build_box_steps,
+            _project_drawer_boxes,
+        )
+
+        cfg_lock = CabinetConfig(
+            width=600, height=760, depth=500,
+            drawer_joinery=DrawerJoineryStyle.DRAWER_LOCK,
+            drawer_box_thickness=12.0,
+            drawer_box_prefinished=True,
+            openings=(OpeningConfig(height_mm=200.0, opening_type="drawer",
+                                    slide_key="blum_tandem_plus_563h"),),
+        )
+        cfg_qqq = CabinetConfig(
+            width=600, height=760, depth=500,
+            drawer_joinery=DrawerJoineryStyle.QQQ,
+            drawer_box_thickness=12.0,
+            drawer_box_prefinished=False,
+            openings=(OpeningConfig(height_mm=200.0, opening_type="drawer",
+                                    slide_key="accuride_3832"),),
+        )
+        p_lock = build_assembly_plan(cfg_lock, "cab_lock")
+        p_qqq = build_assembly_plan(cfg_qqq, "cab_qqq")
+
+        grouped, all_boxes, steps = _project_drawer_boxes([p_lock, p_qqq])
+        # Distinct joinery/slide must NOT collapse into one bucket.
+        assert len(grouped) == 2
+
+        cap = _box_table_caption(all_boxes)
+        cap_rev = _box_table_caption(list(reversed(all_boxes)))
+        assert cap == cap_rev
+        assert "MIXED corners" in cap
+        assert "front-lapping" in cap and "side-lapping" in cap
+        assert "0 mm" not in cap
+
+        step_txt = " ".join(
+            " ".join((s.title, s.body) + tuple(s.checklist)) for s in steps
+        )
+        assert "0 mm lip" not in step_txt
+        assert "MIXED raw & pre-finished" in step_txt
+        assert "MIXED corner styles" in step_txt
+        assert "(2 box heights)" in step_txt
+        single_txt = " ".join(p_lock.box_steps[0].checklist)
+        assert "(1 box height)" in single_txt
+        assert "box heights" not in single_txt
+
+        # Multiple distinct front lips (e.g. 2 mm + 3.2 mm) must BOTH appear.
+        import dataclasses
+        b_lip2 = dataclasses.replace(p_lock.drawer_boxes[0], lip=2.0)
+        b_lip32 = dataclasses.replace(p_lock.drawer_boxes[0], lip=3.2)
+        lip_steps = _build_box_steps([b_lip2, b_lip32, p_qqq.drawer_boxes[0]], cfg_lock)
+        lip_txt = " ".join(s.body for s in lip_steps)
+        assert "2 mm and 3.2 mm lip" in lip_txt
+        assert "0 mm lip" not in lip_txt
+
+        # Order invariance on mixed batch steps.
+        class _P:
+            drawer_box_prefinished = "mixed"
+        fwd = [" ".join((s.title, s.body) + tuple(s.checklist))
+               for s in _build_box_steps(all_boxes, _P())]
+        rev = [" ".join((s.title, s.body) + tuple(s.checklist))
+               for s in _build_box_steps(list(reversed(all_boxes)), _P())]
+        assert fwd == rev
+
+        # "Runners constrain INSIDE width" must exclude side-mount boxes.
+        lock_box = p_lock.drawer_boxes[0]
+        qqq_box = p_qqq.drawer_boxes[0]
+        assert lock_box.clearance_reference == "inside"
+        assert qqq_box.clearance_reference == "outside"
+        assert f"{lock_box.box_inside_width:g} inside" in step_txt
+        assert f"{qqq_box.box_inside_width:g} inside" not in step_txt
+
+    def test_m2_under_top_pocket_back_never_mentions_grooves(self):
+        cfg = CabinetConfig(
+            width=900, height=760, depth=500,
+            back_capture="pocket",
+            back_style="under_top",
+            fixed_shelf_positions=(380.0,),
+        )
+        plan = build_assembly_plan(cfg, "kid2_shelf_like")
+        all_step_txt = " ".join(
+            " ".join((s.title, s.body) + tuple(s.checklist))
+            for s in plan.steps
+        )
+        assert "groove" not in all_step_txt.lower()
+        html = generate_assembly_html([plan], "kid2_test")
+        assert "grooves" not in html.lower()
+
+        # Captive dado glue-up matches 3D order: left side -> back -> right side.
+        dado_cfg = CabinetConfig(
+            width=900, height=760, depth=500,
+            back_capture="dado",
+            columns=[
+                ColumnConfig(width_mm=423.0, openings=()),
+                ColumnConfig(width_mm=423.0, openings=()),
+            ],
+        )
+        dado_plan = build_assembly_plan(dado_cfg, "dado_cab")
+        glue = next(s for s in dado_plan.steps if s.title.startswith("Glue up"))
+        glue_txt = " ".join(glue.checklist)
+        assert "seat left side" in glue_txt
+        assert "bottom, left-side, and top grooves" in glue_txt
+        assert "close right side" in glue_txt
+
+    def test_m3_dual_face_divider_emits_two_handed_cards(self):
+        from cabineteer.assembly import _group_face_mortise_cards
+
+        cfg = CabinetConfig(
+            width=900, height=760, depth=450,
+            columns=[
+                ColumnConfig(width_mm=423.0, openings=(), fixed_shelf_positions=(350.0,)),
+                ColumnConfig(width_mm=423.0, openings=(), fixed_shelf_positions=(350.0,)),
+            ],
+        )
+        plan = build_assembly_plan(cfg, "dual_div")
+        cards, _ = _group_face_mortise_cards(plan, {})
+        div_cards = [c for c in cards if c["canonical"] == "column_divider"]
+        assert len(div_cards) == 2
+        assert [c["only_face_side"] for c in div_cards] == ["left face", "right face"]
+        assert [c["bench_face_label"] for c in div_cards] == ["LEFT FACE UP", "RIGHT FACE UP"]
+
+    def test_m5_thin_stock_spacer_specs_and_mixed_pass1_butt_cards(self):
+        from cabineteer.assembly import (
+            _build_pass1_edge_cards,
+            _edge_mortise_schedule,
+            _face_card_specs,
+        )
+
+        # 12 mm thin-stock cabinet: side end rows print spacer guidance, NOT "flush".
+        thin_cfg = CabinetConfig(
+            width=600, height=700, depth=450,
+            side_thickness=12.0, top_thickness=12.0, bottom_thickness=12.0,
+            shelf_thickness=12.0,
+        )
+        thin_plan = build_assembly_plan(thin_cfg, "thin_cab")
+        side_pm = next(p for p in thin_plan.panels if p.canonical == "side")
+        specs = " ".join(_face_card_specs(side_pm))
+        assert "spacer 4 mm past end -> slot 6 mm" in specs
+        assert "flush (" not in specs
+
+        # Mixed 18 mm carcass + 12 mm fixed shelf: TWO separate Pass 1 butt cards!
+        mix_cfg = CabinetConfig(
+            width=600, height=760, depth=500,
+            shelf_thickness=12.0, fixed_shelf_positions=(380.0,),
+        )
+        mix_plan = build_assembly_plan(mix_cfg, "mix_butt")
+        sched = _edge_mortise_schedule(mix_plan)
+        p1 = _build_pass1_edge_cards(mix_plan, sched)
+        assert [c["kind"] for c in p1] == ["butt", "butt_thin"]
+        assert [c["ref_offset"] for c in p1] == [10.0, 6.0]
+        html = generate_assembly_html([mix_plan], "mix_butt_proj")
+        assert "10 mm standard" in html and "thin stock" in html
+
+    def test_m6_server_null_args_and_drawers_on_pocket_screw_cabinets(
+        self, tmp_path, monkeypatch
+    ):
+        from cabineteer import project as pmod
+        from cabineteer.server import (
+            _tool_design_project,
+            _tool_generate_assembly_instructions,
+            _tool_generate_project_cutlist,
+        )
+
+        monkeypatch.setattr(pmod, "project_dir", lambda: tmp_path / "proj")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        # Project with pocket_screw cabinet (2 drawers) + floating_tenon cabinet (0 drawers).
+        self._run(_tool_design_project({
+            "name": "mixed_joinery",
+            "cabinets": [
+                {"name": "cab_pocket", "config": {
+                    "width": 600, "height": 760, "depth": 500,
+                    "carcass_joinery": "pocket_screw",
+                    "drawer_config": [[362, "drawer"], [362, "drawer"]],
+                }},
+                {"name": "cab_domino", "config": {
+                    "width": 600, "height": 760, "depth": 500,
+                    "carcass_joinery": "floating_tenon",
+                    "drawer_config": [[724, "open"]],
+                }},
+            ],
+        }))
+
+        # Explicit None for section/format/paper falls back cleanly without ValueError.
+        res_null = self._run(_tool_generate_assembly_instructions({
+            "project_name": "mixed_joinery",
+            "section": None, "format": None, "paper": None,
+        }))
+        p_null = json.loads(res_null[0].text)
+        assert p_null["section"] == "all"
+        assert "html" in p_null["files"]
+
+        # section="drawers" includes pocket_screw cabinet's drawer boxes with exact DB<n> parity!
+        import csv
+        res_cut = self._run(_tool_generate_project_cutlist({
+            "project_name": "mixed_joinery"}))
+        cut_csv = Path(json.loads(res_cut[0].text)["files"]["csv"])
+        with cut_csv.open(encoding="utf-8", newline="") as f:
+            expected_db = sorted({
+                row["ID"] for row in csv.DictReader(f)
+                if str(row.get("ID", "")).startswith("DB")
+            })
+        assert expected_db
+
+        res_drw = self._run(_tool_generate_assembly_instructions({
+            "project_name": "mixed_joinery",
+            "format": "html",
+            "section": "drawers",
+        }))
+        p_drw = json.loads(res_drw[0].text)
+        assert p_drw["section"] == "drawers"
+        html = Path(p_drw["files"]["html"]).read_text(encoding="utf-8")
+        assert "2 total" in html
+        assert sorted(set(re.findall(r"DB\d+", html))) == expected_db
+
+    def test_m7_machine_setup_groups_order_invariant(self):
+        from cabineteer.assembly import _machine_setup_groups
+
+        miter = build_assembly_plan(
+            CabinetConfig(width=800, height=700, depth=450, carcass_corner_style="miter"),
+            "cab_miter",
+        )
+        butt = build_assembly_plan(
+            CabinetConfig(width=800, height=700, depth=450, carcass_corner_style="butt"),
+            "cab_butt",
+        )
+        p_mb, ov_mb = _machine_setup_groups([miter, butt])
+        p_bm, ov_bm = _machine_setup_groups([butt, miter])
+        assert p_mb == p_bm
+        assert ov_mb == ov_bm
+        assert len(ov_mb) == 1
+        assert ov_mb[0][0] == "cab_miter"
+        ov_keys = {k for k, _ in ov_mb[0][1]}
+        assert "Miter corners" in ov_keys and "Miter placement" in ov_keys
+
+    def test_m8_is_mirror_pair_respects_divider_index_on_4col(self):
+        cfg_a = CabinetConfig(
+            width=1090, height=760, depth=500,
+            columns=[
+                ColumnConfig(width_mm=200, openings=()),
+                ColumnConfig(width_mm=250, openings=(), fixed_shelf_positions=(350.0,)),
+                ColumnConfig(width_mm=350, openings=()),
+                ColumnConfig(width_mm=200, openings=()),
+            ],
+        )
+        cfg_false = CabinetConfig(
+            width=1090, height=760, depth=500,
+            columns=[
+                ColumnConfig(width_mm=200, openings=()),
+                ColumnConfig(width_mm=350, openings=(), fixed_shelf_positions=(350.0,)),
+                ColumnConfig(width_mm=250, openings=()),
+                ColumnConfig(width_mm=200, openings=()),
+            ],
+        )
+        cfg_true = CabinetConfig(
+            width=1090, height=760, depth=500,
+            columns=[
+                ColumnConfig(width_mm=200, openings=()),
+                ColumnConfig(width_mm=350, openings=()),
+                ColumnConfig(width_mm=250, openings=(), fixed_shelf_positions=(350.0,)),
+                ColumnConfig(width_mm=200, openings=()),
+            ],
+        )
+        pa = build_assembly_plan(cfg_a, "a")
+        pf = build_assembly_plan(cfg_false, "f")
+        pt = build_assembly_plan(cfg_true, "t")
+        assert _is_mirror_pair(pa, pf) is False
+        assert _is_mirror_pair(pa, pt) is True
+
+    def test_m9_door_floor_updates_thicknesses_and_face_mortised_thicknesses(self):
+        cfg = CabinetConfig(
+            width=600, height=760, depth=500,
+            side_thickness=12.0, shelf_thickness=12.0,
+            openings=(
+                OpeningConfig(height_mm=250.0, opening_type="drawer"),
+                OpeningConfig(height_mm=474.0, opening_type="door"),
+            ),
+        )
+        plan = build_assembly_plan(cfg, "thin_floor")
+        assert 12.0 in plan.panel_thicknesses
+        assert 12.0 in plan.face_mortised_thicknesses
+
+        cfg_thin_floor_18_side = CabinetConfig(
+            width=600, height=760, depth=500,
+            side_thickness=18.0, top_thickness=18.0, bottom_thickness=18.0,
+            shelf_thickness=12.0,
+            openings=(
+                OpeningConfig(height_mm=250.0, opening_type="drawer"),
+                OpeningConfig(height_mm=474.0, opening_type="door"),
+            ),
+        )
+        plan2 = build_assembly_plan(cfg_thin_floor_18_side, "mixed_floor")
+        assert 12.0 in plan2.panel_thicknesses
+        assert 18.0 in plan2.face_mortised_thicknesses
+
+    def test_minor_nits_deltas_punctuation_and_pdf_unicode_sanitization(self):
+        from cabineteer.assembly import _dedupe_project_steps, _project_registration
+
+        # Glue-up replacement delta + DRY FIT size_key delta.
+        plans = _kapex_plans()
+        merged, _ = _dedupe_project_steps(plans)
+        glue_entry = next(e for e in merged if e["step"].title == "Glue up in stages")
+        assert any("Replaces Stage 1/2 above:" in txt for _c, txt in glue_entry["deltas"])
+
+        p5 = build_assembly_plan(CabinetConfig(width=600, height=760, depth=500, side_thickness=18.0), "c5")
+        p8 = build_assembly_plan(CabinetConfig(width=600, height=760, depth=500, side_thickness=25.0), "c8")
+        m_sz, _ = _dedupe_project_steps([p5, p8])
+        dry_entry = next(e for e in m_sz if e["step"].title.startswith("DRY FIT"))
+        assert any(f"({p8.size_key})" in txt for _c, txt in dry_entry["deltas"])
+
+        # _project_registration scopes thin-stock thickness to selected plan.
+        p_div = build_assembly_plan(
+            CabinetConfig(
+                width=900, height=760, depth=500,
+                columns=[ColumnConfig(width_mm=423, openings=()),
+                         ColumnConfig(width_mm=423, openings=())],
+            ),
+            "div_18",
+        )
+        p_thin = build_assembly_plan(
+            CabinetConfig(width=600, height=760, depth=500,
+                          side_thickness=12.0, top_thickness=12.0, bottom_thickness=12.0),
+            "thin_12",
+        )
+        reg = _project_registration([p_div, p_thin])
+        assert reg is not None and reg["case"] == "divider"
+        assert reg["stock_thickness"] == pytest.approx(18.0)
+
+        # Glue-up punctuation clean when both between_divs and outer_col shelves exist.
+        cfg_3c = CabinetConfig(
+            width=1200, height=760, depth=500,
+            columns=[
+                ColumnConfig(width_mm=376, openings=(), fixed_shelf_positions=(300.0,)),
+                ColumnConfig(width_mm=376, openings=(), fixed_shelf_positions=(350.0,)),
+                ColumnConfig(width_mm=376, openings=()),
+            ],
+        )
+        p3c = build_assembly_plan(cfg_3c, "c3")
+        g3c = next(s for s in p3c.steps if s.title == "Glue up in stages")
+        assert ". and cap" not in " ".join(g3c.checklist)
+        assert "(check square), seat" in " ".join(g3c.checklist)
+
+        # _pdf_safe unifies Unicode/minus sanitization and renders cleanly in PDF.
+        assert _pdf_safe("10 − 6 = 4 · ↓ ✗ • ≈ Ω") == "10 - 6 = 4 · v x * ~ ?"
+        pytest.importorskip("reportlab")
+        from cabineteer.assembly import generate_assembly_pdf
+        pdf_bytes = generate_assembly_pdf(
+            [p5], "Proj − ↓ ✗ • ≈ Ω", section="carcass"
+        )
+        assert pdf_bytes.startswith(b"%PDF")

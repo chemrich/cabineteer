@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import importlib
 from pathlib import Path
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -28,6 +30,7 @@ from cabineteer.assembly_diagrams import (
     _estimate_pill_size,
     _pdf_safe_text,
     _rects_overlap,
+    _short_mortise_row_tag,
     build_carcass_step_diagrams,
     build_drawer_box_diagram,
     build_edge_mortise_card,
@@ -448,9 +451,41 @@ def test_svg_xml_escaping_special_chars():
 
 
 def test_lite_mode_no_cadquery_and_clean_reportlab_importerror(monkeypatch):
-    """Confirm assembly_diagrams never imports cadquery and raises clean ImportError
-    from make_diagram_flowable when reportlab is unavailable."""
-    assert "cadquery" not in sys.modules or True  # never required by assembly_diagrams
+    """Confirm assembly_diagrams never imports cadquery/reportlab at top level
+    and raises clean ImportError from make_diagram_flowable when reportlab is unavailable."""
+    src_path = Path(__file__).resolve().parents[1] / "src" / "cabineteer" / "assembly_diagrams.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden_top = {"cadquery", "reportlab", "opcut", "rectpack"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_top
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_top
+
+    # Real subprocess lite check: block cadquery/reportlab/opcut/rectpack and confirm
+    # assembly_diagrams imports cleanly and renders SVG with zero optional dependencies.
+    lite_script = (
+        "import sys\n"
+        "BLOCKED = {'cadquery', 'reportlab', 'opcut', 'rectpack'}\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in BLOCKED:\n"
+        "            raise ImportError(f'blocked {name}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "from cabineteer.assembly_diagrams import build_carcass_step_diagrams, render_diagram_svg\n"
+        "from cabineteer.cabinet import CabinetConfig\n"
+        "from cabineteer.joinery import CarcassJoinery\n"
+        "assert not (BLOCKED & set(sys.modules))\n"
+        "diags = build_carcass_step_diagrams(CabinetConfig(width=600, height=720, depth=500, carcass_joinery=CarcassJoinery.FLOATING_TENON))\n"
+        "assert render_diagram_svg(diags[0]).startswith('<svg ')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", lite_script],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess lite-import check failed: {proc.stderr}"
 
     real_import = builtins.__import__
 
@@ -819,3 +854,434 @@ def test_qa_regressions_horizontal_dims_rabbet_ruler_and_reg_shelf():
     fs = next(p for p in reg_texts if p.text == "fixed shelf")
     assert yl.anchor == "end" and fs.anchor == "start"
     assert yl.x < fs.x - 8.0
+
+
+# ─── 8. PR #109 Review Regression Tests (C1, C2, M3, M4, M5, Minor) ──────────
+
+
+def test_c1_top_underside_up_is_physically_flipped():
+    """Top laid UNDERSIDE UP with FRONT toward viewer MUST have flip_x=True:
+    CABINET LEFT (0) on bench-RIGHT, CABINET RIGHT on bench-LEFT, batten right."""
+    cfg = _dividers_only_cab()
+    plan = build_assembly_plan(cfg, cabinet_name="left_bench", id_map={"bottom": "B1", "top": "T1"})
+    bot = next(p for p in plan.panels if p.canonical == "bottom")
+    top = next(p for p in plan.panels if p.canonical == "top")
+
+    d_bot = build_face_mortise_card(bot)
+    d_top = build_face_mortise_card(top)
+    _assert_diagram_invariants(d_bot)
+    _assert_diagram_invariants(d_top)
+
+    top_texts = [p for p in d_top.primitives if isinstance(p, TextPrim)]
+    top_joined = " | ".join(p.text for p in top_texts)
+    assert "UNDERSIDE UP (FLIPPED)" in top_joined
+    assert "batten right" in top_joined
+    assert "batten left" not in top_joined
+
+    cab_left = next(p for p in top_texts if "CABINET LEFT (0)" in p.text)
+    cab_right = next(p for p in top_texts if "CABINET RIGHT" in p.text)
+    assert cab_left.x > d_top.width * 0.55
+    assert cab_right.x < d_top.width * 0.45
+
+    # Bottom remains unflipped with LEFT END (0) on bench-LEFT and batten left
+    bot_texts = [p for p in d_bot.primitives if isinstance(p, TextPrim)]
+    bot_joined = " | ".join(p.text for p in bot_texts)
+    assert "TOP FACE UP" in bot_joined
+    assert "batten left" in bot_joined
+    bot_zero = next(p for p in bot_texts if "LEFT END (0)" in p.text)
+    assert bot_zero.x < d_bot.width * 0.45
+
+
+def test_c2_handed_sides_and_unhanded_side_only_tags():
+    """Handed left/right side cards reflect physically and filter opposite-side-only
+    rows; unhanded fallback preserves [L ONLY] and [R ONLY] in tags & pills."""
+    cfg = CabinetConfig(
+        width=1200.0, height=800.0, depth=500.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        columns=[
+            ColumnConfig(
+                width_mm=380.0,
+                openings=(OpeningConfig(height_mm=764.0, opening_type="open"),),
+                fixed_shelf_positions=(320.0,),
+            ),
+            ColumnConfig(
+                width_mm=380.0,
+                openings=(OpeningConfig(height_mm=764.0, opening_type="open"),),
+            ),
+            ColumnConfig(
+                width_mm=368.0,
+                openings=(OpeningConfig(height_mm=764.0, opening_type="door"),),
+                fixed_shelf_positions=(480.0,),
+            ),
+        ],
+    )
+    plan = build_assembly_plan(cfg, cabinet_name="asym_sides")
+    side = next(p for p in plan.panels if p.canonical == "side")
+
+    assert _short_mortise_row_tag("col 1 shelf 1 (left side only)") == "C1 Shelf 1 [L ONLY]"
+    assert _short_mortise_row_tag("col 3 shelf 1 (right side only)") == "C3 Shelf 1 [R ONLY]"
+
+    # Right side: flip_x=False, BOTTOM (0) on bench-LEFT, batten left, excludes col 1 shelf
+    d_right = build_face_mortise_card(side, side_hand="right")
+    _assert_diagram_invariants(d_right)
+    rt = [p for p in d_right.primitives if isinstance(p, TextPrim)]
+    rt_joined = " | ".join(p.text for p in rt)
+    assert "RIGHT SIDE · INNER UP" in rt_joined
+    assert "batten left" in rt_joined
+    assert "C3 Shelf 1" in rt_joined
+    assert "C1 Shelf 1" not in rt_joined
+    r_btm = next(p for p in rt if "BTM (0)" in p.text or "BOTTOM (0)" in p.text)
+    assert r_btm.x < d_right.width * 0.45
+
+    # Left side: flip_x=True, BOTTOM (0) on bench-RIGHT, batten right, excludes col 3 shelf
+    d_left = build_face_mortise_card(side, side_hand="left")
+    _assert_diagram_invariants(d_left)
+    lt = [p for p in d_left.primitives if isinstance(p, TextPrim)]
+    lt_joined = " | ".join(p.text for p in lt)
+    assert "LEFT SIDE · INNER UP" in lt_joined
+    assert "batten right" in lt_joined
+    assert "C1 Shelf 1" in lt_joined
+    assert "C3 Shelf 1" not in lt_joined
+    l_btm = next(p for p in lt if "BTM (0)" in p.text or "BOTTOM (0)" in p.text)
+    assert l_btm.x > d_left.width * 0.55
+
+    # Unhanded fallback: preserves [L ONLY] and [R ONLY] in rear tags AND dimension pills
+    d_both = build_face_mortise_card(side)
+    _assert_diagram_invariants(d_both)
+    bt_texts = [p.text for p in d_both.primitives if isinstance(p, TextPrim)]
+    assert any("C1 Shelf 1 [L ONLY]" in t for t in bt_texts)
+    assert any("C3 Shelf 1 [R ONLY]" in t for t in bt_texts)
+    assert any("slot" in t and "[L ONLY]" in t for t in bt_texts)
+    assert any("slot" in t and "[R ONLY]" in t for t in bt_texts)
+
+
+def test_m3_dual_face_divider_split_and_combined_fallback():
+    """Dual-face dividers render cleanly per face via only_face_side, and the
+    combined fallback excludes opposite-face rows from wrong-datum tiers."""
+    cfg = CabinetConfig(
+        width=900.0, height=760.0, depth=480.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        columns=[
+            ColumnConfig(
+                width_mm=420.0,
+                openings=(OpeningConfig(height_mm=724.0, opening_type="open"),),
+                fixed_shelf_positions=(380.0,),
+            ),
+            ColumnConfig(
+                width_mm=426.0,
+                openings=(OpeningConfig(height_mm=724.0, opening_type="open"),),
+                fixed_shelf_positions=(380.0, 560.0),
+            ),
+        ],
+    )
+    plan = build_assembly_plan(cfg, cabinet_name="dual_div")
+    div = next(p for p in plan.panels if p.canonical == "column_divider")
+
+    # Split per face
+    d_l = build_face_mortise_card(div, only_face_side="left face")
+    d_r = build_face_mortise_card(div, only_face_side="right face")
+    _assert_diagram_invariants(d_l)
+    _assert_diagram_invariants(d_r)
+
+    tl = [p for p in d_l.primitives if isinstance(p, TextPrim)]
+    tr = [p for p in d_r.primitives if isinstance(p, TextPrim)]
+    assert any("LEFT FACE UP" in p.text for p in tl)
+    assert any("RIGHT FACE UP" in p.text for p in tr)
+    assert any("C1 Shelf 1" in p.text for p in tl)
+    assert not any("C2 Shelf 1" in p.text for p in tl)
+    assert any("C2 Shelf 1" in p.text for p in tr)
+    assert not any("C1 Shelf 1" in p.text for p in tr)
+    assert next(p for p in tl if "BOTTOM (0)" in p.text).x < d_l.width * 0.45
+    assert next(p for p in tr if "BOTTOM (0)" in p.text).x > d_r.width * 0.55
+
+    # Combined fallback: only 1 horizontal dim tier (for primary left face), plus amber FLIP note, no overlapping rear tags
+    d_comb = build_face_mortise_card(div)
+    _assert_diagram_invariants(d_comb)
+    dim_lines = [
+        p for p in d_comb.primitives
+        if isinstance(p, LinePrim) and p.stroke == "#1e293b" and not p.dash and abs(p.stroke_width - 1.0) < 0.05
+    ]
+    assert len(dim_lines) == 1, f"Opposite-face row must not emit wrong-datum tier: {dim_lines}"
+    ct = [p for p in d_comb.primitives if isinstance(p, TextPrim)]
+    assert any("Other face (FLIP to right face)" in p.text for p in ct)
+    t_c1 = next(p for p in ct if p.text == "C1 Shelf 1")
+    t_c2 = next(p for p in ct if "C2 Shelf 1 (FLIP: right face)" in p.text)
+    t_c2b = next(p for p in ct if "C2 Shelf 2 (FLIP: right face)" in p.text)
+    for ta, tb in ((t_c1, t_c2), (t_c1, t_c2b), (t_c2, t_c2b)):
+        wa = len(ta.text) * ta.font_size * 0.55
+        wb = len(tb.text) * tb.font_size * 0.55
+        ba = (ta.x - wa * 0.5, ta.y - 9.0, ta.x + wa * 0.5, ta.y + 2.0)
+        bb = (tb.x - wb * 0.5, tb.y - 9.0, tb.x + wb * 0.5, tb.y + 2.0)
+        assert not _rects_overlap(ba, bb, pad=1.0), f"Rear tags overlapped: {ta} vs {tb}"
+
+
+def test_m4_miter_includes_global_horiz_and_inner_panels():
+    """Mitered carcasses with global shelves/door floors or dividers include
+    them in both pre-fold and miter_fold diagrams."""
+    # 1. Plain miter baseline polygon count inside miter_fold
+    plain_mf = next(
+        d for d in build_carcass_step_diagrams(_plain_box(carcass_corner_style="miter"))
+        if d.kind == "miter_fold"
+    )
+    plain_polys = sum(1 for p in plain_mf.primitives if isinstance(p, PolyPrim))
+
+    # 2. Miter + global fixed shelf
+    sh_cfg = _global_shelf_cab(1, carcass_corner_style="miter")
+    sh_diags = build_carcass_step_diagrams(sh_cfg)
+    assert sh_diags[0].kind == "action"
+    assert "left side" in sh_diags[0].title.lower()
+    sh_mf = next(d for d in sh_diags if d.kind == "miter_fold")
+    assert sum(1 for p in sh_mf.primitives if isinstance(p, PolyPrim)) > plain_polys
+    for d in sh_diags:
+        _assert_diagram_invariants(d)
+
+    # 3. Miter + single-column door floor
+    fl_cfg = _single_col_door_floor_cab(carcass_corner_style="miter")
+    fl_diags = build_carcass_step_diagrams(fl_cfg)
+    assert fl_diags[0].kind == "action"
+    assert "floor" in fl_diags[0].title.lower()
+    fl_mf = next(d for d in fl_diags if d.kind == "miter_fold")
+    assert sum(1 for p in fl_mf.primitives if isinstance(p, PolyPrim)) > plain_polys
+    for d in fl_diags:
+        _assert_diagram_invariants(d)
+
+    # 4. Miter + dividers + shelf: inner panels persist inside miter_fold
+    div_cfg = _outer_col_shelf_cab(carcass_corner_style="miter")
+    div_diags = build_carcass_step_diagrams(div_cfg)
+    assert div_diags[0].kind == "action"
+    div_mf = next(d for d in div_diags if d.kind == "miter_fold")
+    assert sum(1 for p in div_mf.primitives if isinstance(p, PolyPrim)) > plain_polys
+    for d in div_diags:
+        _assert_diagram_invariants(d)
+
+
+def test_m5_thin_stock_side_end_spacer_labels():
+    """Thin stock (< 15 mm) side end rows print 'spacer 4 mm PAST end · slot 6'
+    instead of 'flush 6'."""
+    cfg = CabinetConfig(
+        width=600.0, height=700.0, depth=450.0,
+        side_thickness=12.0, bottom_thickness=12.0, top_thickness=12.0, shelf_thickness=12.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        fixed_shelf_positions=(350.0,),
+    )
+    plan = build_assembly_plan(cfg, cabinet_name="thin_12")
+    side = next(p for p in plan.panels if p.canonical == "side")
+    for hand in ("left", "right", ""):
+        diag = build_face_mortise_card(side, side_hand=hand)
+        _assert_diagram_invariants(diag)
+        joined = " | ".join(p.text for p in diag.primitives if isinstance(p, TextPrim))
+        assert "spacer 4 mm PAST end · slot 6" in joined
+        assert "spacer 4 mm PAST end · slot 694" in joined
+        assert "flush 6" not in joined
+        assert "flush 694" not in joined
+
+
+def test_stopped_side_rear_rabbet_hatch():
+    """Passing back_capture_stop_margin > 0 stops the side rear rabbet/dado
+    cutaway polygon inside both panel ends."""
+    cfg = _plain_box(back_capture="rabbet")
+    side = next(p for p in build_assembly_plan(cfg).panels if p.canonical == "side")
+    d_full = build_face_mortise_card(side, back_capture_stop_margin=0.0)
+    d_stop = build_face_mortise_card(side, back_capture_stop_margin=24.0)
+    _assert_diagram_invariants(d_full)
+    _assert_diagram_invariants(d_stop)
+
+    poly_full = next(p for p in d_full.primitives if isinstance(p, PolyPrim) and p.fill == "#dfd2b5")
+    poly_stop = next(p for p in d_stop.primitives if isinstance(p, PolyPrim) and p.fill == "#dfd2b5")
+    span_full = max(x for x, _ in poly_full.points) - min(x for x, _ in poly_full.points)
+    span_stop = max(x for x, _ in poly_stop.points) - min(x for x, _ in poly_stop.points)
+    assert span_stop < span_full - 4.0
+
+
+def test_drawer_box_diagram_mixed_lap_and_mixed_back_machining_order_invariant():
+    """Mixed front-lapping + side-lapping boxes emit a MIXED corner lap subtitle,
+    and mixed back_machining specs are strictly order-invariant."""
+    from types import SimpleNamespace
+
+    cfg_lock = _plain_box(
+        drawer_joinery=DrawerJoineryStyle.DRAWER_LOCK,
+        drawer_slide="blum_tandem_550h",
+        openings=[OpeningConfig(height_mm=220.0, opening_type="drawer")],
+    )
+    cfg_hl = _plain_box(
+        drawer_joinery=DrawerJoineryStyle.HALF_LAP,
+        drawer_slide="accuride_3832",
+        openings=[OpeningConfig(height_mm=220.0, opening_type="drawer")],
+    )
+    boxes = build_drawer_box_plans(cfg_lock) + build_drawer_box_plans(cfg_hl)
+    d1 = build_drawer_box_diagram(boxes)
+    d2 = build_drawer_box_diagram(list(reversed(boxes)))
+    assert d1 is not None and d1 == d2
+    _assert_diagram_invariants(d1)
+    joined = " | ".join(p.text for p in d1.primitives if isinstance(p, TextPrim))
+    assert "MIXED corner lap" in joined
+
+    # Distinct back_machining specs must be strictly order-invariant
+    b_a = SimpleNamespace(
+        laps_front=True, joinery="drawer_lock", bottom_thickness=6.0,
+        dado_depth=6.0, dado_inset=13.0, lip=3.2, engagement=0.0,
+        back_machining=SimpleNamespace(
+            notch_min_width_mm=35.0, notch_height_mm=13.0,
+            hook_bore_diameter_mm=6.0, hook_bore_depth_mm=10.0,
+            template_part="T65.1600.01",
+        ),
+    )
+    b_b = SimpleNamespace(
+        laps_front=True, joinery="drawer_lock", bottom_thickness=6.0,
+        dado_depth=6.0, dado_inset=13.0, lip=3.2, engagement=0.0,
+        back_machining=SimpleNamespace(
+            notch_min_width_mm=33.0, notch_height_mm=14.0,
+            hook_bore_diameter_mm=6.0, hook_bore_depth_mm=12.0,
+            template_part="ALT.JIG",
+        ),
+    )
+    dm1 = build_drawer_box_diagram([b_a, b_b])
+    dm2 = build_drawer_box_diagram([b_b, b_a])
+    assert dm1 is not None and dm1 == dm2
+    _assert_diagram_invariants(dm1)
+    m_texts = " | ".join(p.text for p in dm1.primitives if isinstance(p, TextPrim))
+    assert "mixed" in m_texts.lower()
+
+
+def test_pdf_safe_text_unified_winansi_and_fallback():
+    """Unified _pdf_safe_text maps minus, arrows, checkboxes, bullets, approx,
+    and replaces unsupported CJK/emoji cleanly for cp1252/Helvetica."""
+    assert _pdf_safe_text("L↔R → ← ↑ ↓ ≥ ≤ − ≈") == "L<->R -> <- ^ v >= <= - ~"
+    assert _pdf_safe_text("☐ ☑ ✓ ✗ • ● ○ ■ ◗ ▭") == "[ ] [x] [x] x * * o # * []"
+    assert _pdf_safe_text('5⅝″') == '55/8"'
+    cjk_emoji = _pdf_safe_text("Cabinet 日本 🪚 OK")
+    cjk_emoji.encode("cp1252")  # must never raise UnicodeEncodeError
+    assert "Cabinet" in cjk_emoji and "OK" in cjk_emoji
+    assert "?" in cjk_emoji
+
+
+def test_qa_multi_tier_pill_no_overlap_compact_subtitle_and_rabbet_batten_clearance():
+    """Lock in visual QA fixes:
+    1. Multi-shelf wide side (3 shelves, side_hand='right' & 'left'): zero overlap among bottom dim pills.
+    2. Compact handed side with bench_face_label: subtitle never collides with top-right badge.
+    3. BACK: rabbet label clears rear grey batten boxes cleanly.
+    """
+    # 1. kid2-shelf step-tall geometry: 1119.2 x 330 x 18 mm, 3 shelves (275.3, 550.6, 825.9)
+    tall_cfg = CabinetConfig(
+        width=600.0, height=1119.2, depth=330.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        fixed_shelf_positions=(275.3, 550.6, 825.9),
+    )
+    tall_side = next(p for p in build_assembly_plan(tall_cfg).panels if p.canonical == "side")
+    for hand in ("right", "left"):
+        d = build_face_mortise_card(tall_side, side_hand=hand)
+        _assert_diagram_invariants(d)
+        pill_rects = [
+            (p.x, p.y, p.x + p.w, p.y + p.h)
+            for p in d.primitives
+            if isinstance(p, RectPrim) and p.fill == "#ffffff" and p.stroke == "#334155"
+        ]
+        assert len(pill_rects) == 3
+        for i in range(len(pill_rects)):
+            for j in range(i + 1, len(pill_rects)):
+                assert not _rects_overlap(pill_rects[i], pill_rects[j], pad=1.0), (
+                    f"Bottom dim pills overlapped on {hand} side: {pill_rects[i]} vs {pill_rects[j]}"
+                )
+
+    # 2. Compact 2-up handed side with bench_face_label duplicating badge
+    kc_cfg = _global_shelf_cab(n_shelves=1, width=600.0, height=690.0, depth=600.0)
+    kc_side = next(p for p in build_assembly_plan(kc_cfg).panels if p.canonical == "side")
+    for hand, lbl in (("left", "Left side · INNER UP"), ("right", "Right side · INNER UP")):
+        d = build_face_mortise_card(kc_side, side_hand=hand, bench_face_label=lbl)
+        _assert_diagram_invariants(d)
+        badge_rect = next(
+            p for p in d.primitives
+            if isinstance(p, RectPrim) and p.y == 6.0 and p.h == 15.0
+        )
+        sub_prim = next(
+            p for p in d.primitives
+            if isinstance(p, TextPrim) and abs(p.y - 26.8) < 0.5
+        )
+        sub_right = sub_prim.x + len(sub_prim.text) * 4.9
+        assert sub_right < badge_rect.x - 4.0, (
+            f"Subtitle {sub_prim.text!r} (right={sub_right}) collides with badge x={badge_rect.x}"
+        )
+
+    # 3. Rabbeted asymmetric side: BACK: rabbet label present and clear of grey batten rear boxes
+    asym_cfg = CabinetConfig(
+        width=1200.0, height=800.0, depth=500.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        back_capture="rabbet",
+        columns=[
+            ColumnConfig(width_mm=380.0, openings=(OpeningConfig(height_mm=764.0, opening_type="open"),), fixed_shelf_positions=(320.0,)),
+            ColumnConfig(width_mm=380.0, openings=(OpeningConfig(height_mm=764.0, opening_type="open"),)),
+            ColumnConfig(width_mm=368.0, openings=(OpeningConfig(height_mm=764.0, opening_type="door"),), fixed_shelf_positions=(320.0,)),
+        ],
+    )
+    asym_plan = build_assembly_plan(asym_cfg)
+    asym_side = next(p for p in asym_plan.panels if p.canonical == "side")
+    d_l = build_face_mortise_card(asym_side, side_hand="left", back_capture_stop_margin=12.0)
+    _assert_diagram_invariants(d_l)
+    bk = next(p for p in d_l.primitives if isinstance(p, TextPrim) and "rabbet" in p.text.lower())
+    # Verify rabbet text does not overlap any batten polygon top-most vertices
+    batten_polys = [p for p in d_l.primitives if isinstance(p, PolyPrim) and p.fill in ("#cbd5e1", "#94a3b8", "#64748b")]
+    assert batten_polys
+    bk_w = len(bk.text) * 5.4
+    bk_box = (bk.x - bk_w * 0.5, bk.y - 9.0, bk.x + bk_w * 0.5, bk.y + 2.0)
+    for bp in batten_polys:
+        xs = [pt[0] for pt in bp.points]
+        ys = [pt[1] for pt in bp.points]
+        pbox = (min(xs), min(ys), max(xs), max(ys))
+        assert not _rects_overlap(bk_box, pbox, pad=0.5), f"BACK label {bk} clipped batten {pbox}"
+
+    # 4. Compact rabbeted Left side (kapex_center geometry): rabbet text stays clear of grey batten
+    kc_rab = _global_shelf_cab(n_shelves=1, width=600.0, height=690.0, depth=600.0, back_capture="rabbet")
+    kc_rab_side = next(p for p in build_assembly_plan(kc_rab).panels if p.canonical == "side")
+    d_kc_l = build_face_mortise_card(kc_rab_side, side_hand="left", back_capture_stop_margin=12.0)
+    _assert_diagram_invariants(d_kc_l)
+    bk_kc = next(p for p in d_kc_l.primitives if isinstance(p, TextPrim) and "rabbet" in p.text.lower())
+    kc_bat_polys = [
+        p for p in d_kc_l.primitives
+        if isinstance(p, PolyPrim) and p.fill in ("#cbd5e1", "#94a3b8", "#64748b")
+    ]
+    assert kc_bat_polys
+    bk_kc_w = len(bk_kc.text) * 5.2
+    bk_kc_box = (bk_kc.x - bk_kc_w * 0.5, bk_kc.y - 9.0, bk_kc.x + bk_kc_w * 0.5, bk_kc.y + 2.0)
+    # Check against horizontal slices of batten polygon edges (no text center inside batten X span at bk_kc.y)
+    bat_xs_at_y = []
+    for bp in kc_bat_polys:
+        pts = bp.points
+        for i in range(len(pts)):
+            p0, p1 = pts[i], pts[(i + 1) % len(pts)]
+            if (p0[1] <= bk_kc.y <= p1[1]) or (p1[1] <= bk_kc.y <= p0[1]):
+                if abs(p1[1] - p0[1]) > 1e-6:
+                    t = (bk_kc.y - p0[1]) / (p1[1] - p0[1])
+                    bat_xs_at_y.append(p0[0] + t * (p1[0] - p0[0]))
+    if bat_xs_at_y:
+        assert bk_kc_box[2] < min(bat_xs_at_y) - 1.0 or bk_kc_box[0] > max(bat_xs_at_y) + 1.0, (
+            f"Interior rabbet label {bk_kc} clipped grey batten X-span [{min(bat_xs_at_y)}, {max(bat_xs_at_y)}]"
+        )
+
+    # 5. Flipped Top with divider near CABINET LEFT (0) (right_bench geometry): leader must not cross CABINET LEFT (0)
+    rb_cfg = CabinetConfig(
+        width=1219.2, height=800.0, depth=600.0,
+        carcass_joinery=CarcassJoinery.FLOATING_TENON,
+        back_capture="rabbet",
+        columns=[
+            ColumnConfig(width_mm=283.6, openings=(OpeningConfig(height_mm=764.0, opening_type="door"),)),
+            ColumnConfig(width_mm=254.0, openings=(OpeningConfig(height_mm=764.0, opening_type="open"),)),
+            ColumnConfig(width_mm=609.6, openings=(OpeningConfig(height_mm=764.0, opening_type="door"),)),
+        ],
+    )
+    rb_top = next(p for p in build_assembly_plan(rb_cfg).panels if p.canonical == "top")
+    d_rb_top = build_face_mortise_card(rb_top, mirror_pair=True)
+    _assert_diagram_invariants(d_rb_top)
+    cab_l = next(p for p in d_rb_top.primitives if isinstance(p, TextPrim) and "CABINET LEFT (0)" in p.text)
+    cab_l_box = (cab_l.x - len(cab_l.text) * 5.2, cab_l.y - 9.0, cab_l.x, cab_l.y + 2.0)
+    leaders = [
+        p for p in d_rb_top.primitives
+        if isinstance(p, LinePrim) and p.stroke == "#64748b" and abs(p.stroke_width - 0.65) < 0.05
+    ]
+    for ln in leaders:
+        for k in range(1, 7):
+            t = k / 7.0
+            px = ln.x1 + (ln.x2 - ln.x1) * t
+            py = ln.y1 + (ln.y2 - ln.y1) * t
+            assert not (cab_l_box[0] <= px <= cab_l_box[2] and cab_l_box[1] <= py <= cab_l_box[3]), (
+                f"Leader {ln} crossed CABINET LEFT (0) box {cab_l_box}"
+            )

@@ -6876,23 +6876,27 @@ async def _tool_generate_project_cutlist(args: dict) -> list[types.TextContent]:
 
 async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextContent]:
     from .assembly import (
-        build_assembly_plan, generate_assembly_html, generate_assembly_pdf,
+        AssemblyPlan,
+        build_assembly_plan,
+        build_drawer_box_plans,
+        generate_assembly_html,
+        generate_assembly_pdf,
         DRY_FIT_TENON_URL,
     )
     from .cutlist import assign_part_ids, consolidate_bom
 
     project = _project_from_args(args)
     _safe_stem(project.name, kind="project name")
-    fmt = str(args.get("format", "both"))
+    fmt = str(args.get("format") or "both").lower()
     if fmt not in ("html", "pdf", "both"):
         # An unknown format used to return success with an empty files
         # dict and no explanation.
         raise ValueError(
             f"format must be 'html', 'pdf', or 'both', got {fmt!r}.")
-    paper = str(args.get("paper", "letter")).lower()
+    paper = str(args.get("paper") or "letter").lower()
     if paper not in ("letter", "a4"):
         raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
-    section = str(args.get("section", "all")).lower()
+    section = str(args.get("section") or "all").lower()
     if section not in ("all", "carcass", "drawers"):
         raise ValueError(
             f"section must be 'all', 'carcass', or 'drawers', got {section!r}.")
@@ -6964,15 +6968,54 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
             plan = build_assembly_plan(
                 cfg, cabinet_name=cname, copies=1, id_map=id_map)
         except ValueError as exc:
-            skipped.append(f"{cname}: {exc}")
-            continue
+            if section == "drawers":
+                boxes = build_drawer_box_plans(cfg, id_map)
+                if not boxes:
+                    skipped.append(f"{cname}: {exc}")
+                    continue
+                from .joinery import (
+                    carcass_domino_size_for_thickness,
+                    get_domino_size,
+                )
+                side_t = float(getattr(cfg, "side_thickness", 18.0))
+                sk = carcass_domino_size_for_thickness(side_t)
+                plan = AssemblyPlan(
+                    cabinet_name=cname,
+                    copies=1,
+                    size_key=sk,
+                    size=get_domino_size(sk),
+                    stock_thickness=side_t,
+                    span=float(cfg.interior_depth),
+                    per_joint=0,
+                    positions=(),
+                    drawer_boxes=boxes,
+                    drawer_box_prefinished=bool(
+                        getattr(cfg, "drawer_box_prefinished", False)),
+                    width=float(cfg.width),
+                    height=float(cfg.height),
+                    depth=float(cfg.depth),
+                )
+            else:
+                skipped.append(f"{cname}: {exc}")
+                continue
         sig = (
             plan.size_key, round(plan.span, 1),
+            plan.corner_style,
+            plan.back_capture,
+            plan.back_style,
+            plan.edge_band_mode,
+            round(plan.edge_band_thickness_mm, 2),
+            plan.drawer_box_prefinished,
+            plan.panel_thicknesses,
             tuple(j.name for j in plan.joints),
-            tuple((pm.panel, round(pm.draw_width, 1),
-                   round(pm.draw_height, 1), pm.rows) for pm in plan.panels),
+            tuple((pm.panel, pm.part_id, round(pm.draw_width, 1),
+                   round(pm.draw_height, 1), round(pm.stock_thickness, 1),
+                   pm.note, pm.rows) for pm in plan.panels),
             tuple((b.column, b.position, b.side_length, b.side_height,
-                   b.front_back_length, b.bottom_thickness, b.slide_key)
+                   b.front_back_length, b.bottom_thickness, b.slide_key,
+                   b.joinery, round(b.lip, 2), round(b.engagement, 2),
+                   round(b.dado_depth, 2), round(b.dado_inset, 2),
+                   round(b.stock_thickness, 1), b.part_ids)
                   for b in plan.drawer_boxes),
         )
         if sig in by_signature:
@@ -6984,6 +7027,8 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
             plans.append(plan)
 
     if not plans:
+        if section == "drawers":
+            return _err("No drawer boxes in this project.")
         return _err(
             "No floating-tenon cabinets in this project — "
             + "; ".join(skipped))

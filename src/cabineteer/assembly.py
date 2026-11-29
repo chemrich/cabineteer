@@ -230,6 +230,7 @@ class AssemblyPlan:
     #: 3D axonometric step diagrams (Agrawala et al. 2003), from assembly_diagrams.py.
     step_diagrams: tuple = ()
     back_capture: str = "pocket"
+    back_capture_engagement: float = 0.0
     back_style: str = "full_height"
     width: float = 0.0
     height: float = 0.0
@@ -304,11 +305,8 @@ def _back_capture_tag(geo) -> str:
 
 def _build_carcass_diagrams(cab_cfg, id_map: Optional[dict],
                             cabinet_name: str) -> tuple:
-    """Build pure-Python 3D→2D Agrawala step diagrams when available."""
-    try:
-        from .assembly_diagrams import build_carcass_step_diagrams
-    except ImportError:
-        return ()
+    """Build pure-Python 3D→2D Agrawala step diagrams."""
+    from .assembly_diagrams import build_carcass_step_diagrams
     return tuple(build_carcass_step_diagrams(
         cab_cfg, id_map=id_map, cabinet_name=cabinet_name))
 
@@ -775,8 +773,8 @@ def build_assembly_plan(
         ))
 
     thicknesses = {side_t, bottom_t, top_t}
-    if global_shelves or any(
-            getattr(c_, "fixed_shelf_positions", ()) or () for c_ in cols):
+    if (global_shelves or floor_labels or any(
+            getattr(c_, "fixed_shelf_positions", ()) or () for c_ in cols)):
         thicknesses.add(shelf_t)
     plan = AssemblyPlan(
         cabinet_name=cabinet_name, copies=copies,
@@ -792,6 +790,7 @@ def build_assembly_plan(
         face_mortised_thicknesses=(),
         panel_thicknesses=tuple(sorted(thicknesses)),
         back_capture=geo.capture,
+        back_capture_engagement=float(geo.engagement) if geo.machined else 0.0,
         back_style=getattr(cab_cfg, "back_style", "full_height"),
         width=float(cab_cfg.width),
         height=height,
@@ -815,8 +814,9 @@ def _face_mortised_thicknesses(plan: AssemblyPlan, cab_cfg) -> list[float]:
     Not every panel does, and a wall claim is only about the ones that do:
     an edge mortise goes into the panel's END and has the whole panel behind
     it. Mirrors how the maps are built — the top and bottom get face rows
-    only where there are dividers, the sides only where there are shelves,
-    and a divider only where its columns carry shelves.
+    only where there are dividers, the sides only where there are shelves
+    or door floors, and a divider only where its columns carry shelves or
+    door floors.
 
     Reducing over every thickness instead put a stop-work warning on a case
     whose 12 mm panels are edge-mortised only, and told the builder to
@@ -827,14 +827,15 @@ def _face_mortised_thicknesses(plan: AssemblyPlan, cab_cfg) -> list[float]:
     global_shelves = list(getattr(cab_cfg, "fixed_shelf_positions", []) or [])
     col_shelves = any(getattr(c, "fixed_shelf_positions", ()) or ()
                       for c in cols)
+    has_floors = any(pm.canonical == "floor" for pm in plan.panels)
     side_t = float(getattr(cab_cfg, "side_thickness", plan.stock_thickness))
     out: list[float] = []
-    if global_shelves or col_shelves:
-        out.append(side_t)                       # side faces take shelf rows
+    if global_shelves or col_shelves or has_floors:
+        out.append(side_t)                       # side faces take shelf/floor rows
     if n_div:
         out.append(float(getattr(cab_cfg, "bottom_thickness", side_t)))
         out.append(float(getattr(cab_cfg, "top_thickness", side_t)))
-    if col_shelves and n_div:
+    if (col_shelves or has_floors) and n_div:
         out.append(side_t)                       # divider faces take them too
     return sorted(set(out))
 
@@ -906,8 +907,7 @@ def _back_capture_step(geo) -> AssemblyStep:
         where = f"a rabbet {cut} at rear edge"
         checks = (
             f"STOP side rabbets {geo.engagement:g} mm past bottom top-face and top underside; run top/bottom through.",
-            f"Rabbet the BACK panel itself: {geo.lap_run:g} mm wide × {geo.lap_depth:g} mm deep around all 4 edges on FRONT face.",
-            "Test-lap scrap before cutting the real back panel.",
+            f"Test-lap scrap first, then machine all 4 edges of the back panel's FRONT face ({geo.lap_run:g} × {geo.lap_depth:g} mm).",
         )
         why = "Half-lap splits the back thickness across case and back rabbets; stopping side cuts avoids exposed corner notches."
     else:
@@ -1009,20 +1009,21 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
     return plans
 
 
+def _slide_label(key: str) -> str:
+    """Resolve a slide config key to its BOM display name."""
+    from .hardware import get_slide
+    try:
+        return get_slide(key).name
+    except KeyError:
+        return key
+
+
 def _slide_name(boxes: list) -> str:
     """Name the slides the way the hardware BOM does, not by config key."""
-    from .hardware import get_slide
-
-    def label(key: str) -> str:
-        try:
-            return get_slide(key).name
-        except Exception:
-            return key
-
     keys = sorted({b.slide_key for b in boxes})
     if len(keys) == 1:
-        return f"{label(keys[0])} throughout."
-    named = ", ".join(label(k) for k in keys)
+        return f"{_slide_label(keys[0])} throughout."
+    named = ", ".join(_slide_label(k) for k in keys)
     return (f"MIXED slides in this run — {named}. Verify each box's row "
             "before mounting.")
 
@@ -1033,14 +1034,33 @@ def _box_table_caption(boxes: list) -> str:
         return ""
     joints = sorted({b.joinery.replace("_", "-") for b in boxes})
     joint = " / ".join(joints)
-    laps_front = all(b.laps_front for b in boxes)
-    if laps_front:
-        lips = sorted({b.lip for b in boxes})
-        lip_txt = " / ".join(f"{l:g} mm" for l in lips)
+    front_boxes = [b for b in boxes if b.laps_front]
+    side_boxes = [b for b in boxes if not b.laps_front]
+    if front_boxes and side_boxes:
+        f_joints = " / ".join(sorted({b.joinery.replace("_", "-") for b in front_boxes}))
+        s_joints = " / ".join(sorted({b.joinery.replace("_", "-") for b in side_boxes}))
+        front_lips = sorted({b.lip for b in front_boxes})
+        lip_txt = " / ".join(f"{l:g} mm" for l in front_lips)
+        engs = sorted({b.engagement for b in side_boxes})
+        seat = (f" seating {' / '.join(f'{e:g} mm' for e in engs)} into each side"
+                if any(engs) else " butting between sides")
+        return (
+            f"MIXED corners ({joint}): {f_joints} (front-lapping, "
+            f"{len(front_boxes)} box{'es' if len(front_boxes) != 1 else ''}) — "
+            f"front & back run FULL box width, sides cut short by 2× lip "
+            f"({lip_txt}/corner — verify on a test corner); "
+            f"{s_joints} (side-lapping, "
+            f"{len(side_boxes)} box{'es' if len(side_boxes) != 1 else ''}) — "
+            f"sides run FULL box depth, front & back cut short{seat}. "
+            "Check finished dims against table."
+        )
+    if front_boxes:
+        front_lips = sorted({b.lip for b in front_boxes})
+        lip_txt = " / ".join(f"{l:g} mm" for l in front_lips)
         return (f"{joint} corners (front-lapping): front & back run FULL box "
                 f"width; sides are cut short by 2× lip ({lip_txt}/corner — "
                 "verify on a test corner). Check finished dims against table.")
-    engs = sorted({b.engagement for b in boxes})
+    engs = sorted({b.engagement for b in side_boxes})
     seat = (f" seating {' / '.join(f'{e:g} mm' for e in engs)} into each side"
             if any(engs) else " butting between sides")
     return (f"{joint} corners (side-lapping): sides run FULL box depth; "
@@ -1099,8 +1119,6 @@ def _groove_step(bottoms: list, depths: list, insets: list) -> AssemblyStep:
 
 def _back_machining_step(boxes: list) -> Optional[AssemblyStep]:
     """Rear drawer-back preparation step (notches + angled hook bores)."""
-    from .hardware import get_slide
-
     machined = [b for b in boxes if b.back_machining is not None]
     if not machined:
         return None
@@ -1112,12 +1130,6 @@ def _back_machining_step(boxes: list) -> Optional[AssemblyStep]:
                        m.template_part),
     )
     all_machined = len(machined) == len(boxes)
-
-    def _slide_label(key: str) -> str:
-        try:
-            return get_slide(key).name
-        except Exception:
-            return key
 
     slide_names = sorted({_slide_label(b.slide_key) for b in machined})
     scope = ("Every drawer back in this run" if all_machined else
@@ -1180,25 +1192,64 @@ def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
     depths = _set("dado_depth")
     insets = _set("dado_inset")
     joints = sorted({b.joinery.replace("_", "-") for b in boxes})
-    lips = _set("lip")
+    front_boxes = [b for b in boxes if b.laps_front]
+    side_boxes = [b for b in boxes if not b.laps_front]
+    mixed_laps = bool(front_boxes and side_boxes)
+    front_lips = sorted({b.lip for b in front_boxes})
     bottoms = _set("bottom_thickness")
     heights = _set("side_height")
     n = len(boxes)
-    laps_front = any(b.laps_front for b in boxes)
-    inside_ref = any(b.clearance_reference == "inside" for b in boxes)
-    widths = sorted({(b.opening_width, b.box_width, b.box_inside_width)
-                     for b in boxes})
+    inside_widths = sorted({
+        (b.opening_width, b.box_width, b.box_inside_width)
+        for b in boxes if b.clearance_reference == "inside"
+    })
+    inside_ref = bool(inside_widths)
 
-    stock_txt = ("pre-finished Baltic birch"
-                 if getattr(cab_cfg, "drawer_box_prefinished", False)
-                 else "Baltic birch")
+    pf = getattr(cab_cfg, "drawer_box_prefinished", False)
+    if pf == "mixed":
+        stock_txt = "Baltic birch (MIXED raw & pre-finished — check cutlist per box)"
+    elif pf is True or pf == "all":
+        stock_txt = "pre-finished Baltic birch"
+    else:
+        stock_txt = "Baltic birch"
     t_txt = _mm(stocks)
     joint = " and ".join(joints)
-    lip = lips[0]
     all_txt = "all " if len(stocks) == 1 and len(joints) == 1 else ""
     bottom_txt = (f"{bottoms[0]:g} mm" if len(bottoms) == 1 else
                   _mm(bottoms) +
                   " — check table row, they are NOT all the same")
+    h_word = "height" if len(heights) == 1 else "heights"
+
+    if mixed_laps:
+        f_joints = " and ".join(sorted({b.joinery.replace("_", "-") for b in front_boxes}))
+        s_joints = " and ".join(sorted({b.joinery.replace("_", "-") for b in side_boxes}))
+        lap_check = (
+            f"MIXED corner styles — {f_joints} ({len(front_boxes)}): fronts/backs run FULL "
+            f"box width and wrap sides (sides cut short); {s_joints} ({len(side_boxes)}): "
+            "sides run FULL box depth (fronts/backs cut short between sides) — use cutlist dims."
+        )
+        lip_txt = _mm(front_lips)
+        corner_body = (
+            f"Batch each corner style separately on marked INSIDE faces: {f_joints} "
+            f"({len(front_boxes)} box{'es' if len(front_boxes) != 1 else ''} — cutlist "
+            f"assumes {lip_txt} lip, CONFIRM ON A TEST CORNER before cutting sides to length) "
+            f"and {s_joints} ({len(side_boxes)} box{'es' if len(side_boxes) != 1 else ''}, "
+            "side-lapping)."
+        )
+    elif front_boxes:
+        lap_check = (
+            "Fronts/backs run FULL box width and wrap sides; sides cut short — use cutlist dims."
+        )
+        lip_txt = _mm(front_lips)
+        corner_body = (
+            f"Batch all four {joint} corners on marked INSIDE faces. Cutlist assumes "
+            f"{lip_txt} lip — CONFIRM ON A TEST CORNER before cutting sides to length."
+        )
+    else:
+        lap_check = (
+            "Sides run FULL box depth; fronts/backs cut short between sides — use cutlist dims."
+        )
+        corner_body = f"Batch all four {joint} corners on marked INSIDE faces."
 
     steps = [
         AssemblyStep(
@@ -1206,23 +1257,19 @@ def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
             f"{n} boxes · {all_txt}{t_txt} {stock_txt} · {joint} corners · "
             f"{bottom_txt} captured bottom. Mark INSIDE face on all 4 parts first.",
             checklist=(
-                f"Group parts into per-box sets ({len(heights)} box heights).",
+                f"Group parts into per-box sets ({len(heights)} box {h_word}).",
                 "Mark INSIDE face on every part — all corner joints and bottom grooves cut on this face.",
-                ("Fronts/backs run FULL box width and wrap sides; sides cut short — use cutlist dims."
-                 if laps_front else
-                 "Sides run FULL box depth; fronts/backs cut short between sides — use cutlist dims."),
+                lap_check,
             ) + ((
                 "Runners constrain INSIDE width: " + "; ".join(
                     f"{ow:g} mm opening → {bw:g} outside / {iw:g} inside"
-                    for ow, bw, iw in widths) + ".",
+                    for ow, bw, iw in inside_widths) + ".",
             ) if inside_ref else ()),
         ),
         _groove_step(bottoms, depths, insets),
         AssemblyStep(
             f"Cut the {joint} corners",
-            f"Batch all four {joint} corners on marked INSIDE faces."
-            + (f" Cutlist assumes {lip:g} mm lip — CONFIRM ON A TEST CORNER before cutting sides to length."
-               if laps_front else ""),
+            corner_body,
             checklist=(
                 "Dial setup on same-stock offcut; verify 90° hand-pressure fit and keep test corner on bench.",
                 "Cut all parts keeping box sets separate; confirm joint lands on INSIDE face.",
@@ -1249,7 +1296,7 @@ def _build_box_steps(boxes: list, cab_cfg) -> list[AssemblyStep]:
             checklist=(
                 ("Check box height and INSIDE width before drilling: "
                  + "; ".join(f"{ow:g} mm opening → {iw:g} mm inside"
-                             for ow, _bw, iw in widths) + "."
+                             for ow, _bw, iw in inside_widths) + "."
                  if inside_ref else
                  "Check box height and width against opening before drilling."),
                 "Mount and cycle each box full travel before hanging faces; clear any bind while empty.",
@@ -1308,17 +1355,23 @@ def _glue_up_step(plan: AssemblyPlan, miter: bool,
     if not has_struct:
         stages.append(
             f"Glue the case in ONE stage (no interior structure). {glue_rule}")
-        if captive_back:
-            stages.append(
-                "Slide the back panel into the 3-sided perimeter grooves "
-                "BEFORE closing the final side — it cannot go in afterwards.")
         if miter:
+            if captive_back:
+                stages.append(
+                    "Slide the back panel into the bottom, left-side, and top "
+                    "grooves BEFORE closing the final side — it cannot go in afterwards.")
             stages += [
                 "Run painter's tape across each miter's OUTSIDE corner as a "
                 "hinge, glue miter faces, and fold closed.",
                 "Pull corners tight with band clamps (plus bar clamps and "
                 "cauls as backup).",
             ]
+        elif captive_back:
+            stages.append(
+                "Seat bottom and top squarely into left side, slide the back "
+                "panel into the bottom, left-side, and top grooves NOW "
+                "(BEFORE closing the final side — it cannot go in afterwards), "
+                "then close right side onto ends and clamp across every joint with cauls.")
         else:
             stages.append(
                 "Seat bottom and top squarely into left side, lower right "
@@ -1331,7 +1384,7 @@ def _glue_up_step(plan: AssemblyPlan, miter: bool,
         if captive_back:
             stages.append(
                 "Slide the back panel into the bottom, left-side, and top "
-                "grooves NOW — once the right side closes it cannot go in afterwards.")
+                "grooves NOW (BEFORE closing the final side — it cannot go in afterwards).")
         if miter:
             stages.append(
                 "STAGE 2 — tape outside miter corners as hinges, fold right "
@@ -1344,34 +1397,48 @@ def _glue_up_step(plan: AssemblyPlan, miter: bool,
         stages.append(
             f"STAGE 1 — inner core. {glue_rule} Glue dividers into BOTTOM "
             "panel, check square, and cap evenly with TOP panel.")
-        if captive_back:
-            stages.append(
-                "Slide the back panel into bottom, top, and first side "
-                "grooves BEFORE closing the final side — it cannot go in afterwards.")
         if miter:
+            if captive_back:
+                stages.append(
+                    "Slide the back panel into the bottom, left-side, and top "
+                    "grooves BEFORE closing the final side — it cannot go in afterwards.")
             stages.append(
                 "STAGE 2 — tape outside miter corners as hinges, fold sides "
                 "closed, and pull tight with band clamps + cauls.")
+        elif captive_back:
+            stages.append(
+                "STAGE 2 — seat left side onto bottom and top ends, slide the "
+                "back panel into the bottom, left-side, and top grooves NOW "
+                "(BEFORE closing the final side — it cannot go in afterwards), "
+                "then close right side and clamp across every joint with cauls.")
         else:
             stages.append(
                 "STAGE 2 — bring both sides squarely onto bottom and top ends; "
                 "clamp across every joint with cauls.")
     elif b_div:
         b_txt = _and_list(b_div)
-        extra_outer = (f" Seat {_and_list(o_col)} into their divider faces."
+        extra_outer = (f" seat {_and_list(o_col)} into their divider faces,"
                        if o_col else "")
         stages.append(
             f"STAGE 1 — inner subassembly. {glue_rule} Glue {b_txt} between "
             f"its bounding dividers FIRST, seat subassembly into BOTTOM "
             f"(check square),{extra_outer} and cap evenly with TOP.")
-        if captive_back:
-            stages.append(
-                "Slide the back panel into the 3-sided perimeter grooves "
-                "BEFORE closing the final side — it cannot go in afterwards.")
         if miter:
+            if captive_back:
+                stages.append(
+                    "Slide the back panel into the bottom, left-side, and top "
+                    "grooves BEFORE closing the final side — it cannot go in afterwards.")
             stages.append(
                 "STAGE 2 — tape outside miter corners as hinges, fold sides "
                 "closed onto all outer ends, and pull tight with band clamps.")
+        elif captive_back:
+            outer_ends = ("bottom, top, and outer shelf/floor ends"
+                          if o_col else "bottom and top ends")
+            stages.append(
+                f"STAGE 2 — seat left side onto its {outer_ends}, slide the "
+                "back panel into the bottom, left-side, and top grooves NOW "
+                "(BEFORE closing the final side — it cannot go in afterwards), "
+                "then close right side onto all outer ends and clamp across every joint with cauls.")
         else:
             outer_ends = ("bottom, top, and outer shelf/floor ends"
                           if o_col else "bottom and top ends")
@@ -1384,14 +1451,20 @@ def _glue_up_step(plan: AssemblyPlan, miter: bool,
             f"STAGE 1 — inner core. {glue_rule} Glue dividers into BOTTOM "
             f"panel, seat {o_txt} into divider faces, check square, and cap "
             "evenly with TOP.")
-        if captive_back:
-            stages.append(
-                "Slide the back panel into the 3-sided perimeter grooves "
-                "BEFORE closing the final side — it cannot go in afterwards.")
         if miter:
+            if captive_back:
+                stages.append(
+                    "Slide the back panel into the bottom, left-side, and top "
+                    "grooves BEFORE closing the final side — it cannot go in afterwards.")
             stages.append(
                 "STAGE 2 — tape outside miter corners as hinges, fold sides "
                 "closed onto all ends, and pull tight with band clamps.")
+        elif captive_back:
+            stages.append(
+                "STAGE 2 — seat left side onto its bottom, top, and outer "
+                "shelf/floor ends, slide the back panel into the bottom, "
+                "left-side, and top grooves NOW (BEFORE closing the final side "
+                "— it cannot go in afterwards), then close right side and clamp with cauls.")
         else:
             stages.append(
                 "STAGE 2 — bring each outer side squarely onto bottom, top, "
@@ -1590,7 +1663,7 @@ def _build_steps(plan: AssemblyPlan, cab_cfg) -> list[AssemblyStep]:
             ),
         ),
         _glue_up_step(plan, miter, has_divider or has_shelf or has_floor,
-                      captive_back=geo.captive),
+                      captive_back=(geo.capture == "dado")),
         AssemblyStep(
             "Square with the back, then cure",
             (("Set back into its grooves during glue-up — it cannot go in afterwards. "
@@ -1957,20 +2030,36 @@ def _is_mirror_pair(a: AssemblyPlan, b: AssemblyPlan) -> bool:
     if _side_sig(a_side, flip=True) != _side_sig(b_side, flip=False):
         return False
 
-    # Also verify divider shelf/floor heights match under L↔R reflection.
+    # Also verify divider shelf/floor heights match under L↔R reflection,
+    # keyed by mirrored divider index (d -> n_div + 1 - d) so 4+ column
+    # cabinets with interior-column shelves never false-positive.
+    n_div = len(a_divs)
+
+    def _div_indices(pm: PanelMortiseMap) -> list[int]:
+        import re
+        m = re.match(r"^column divider\s+([\d,\s]+)", pm.panel)
+        if m:
+            nums = [int(tok) for tok in re.findall(r"\d+", m.group(1))]
+            if nums:
+                return nums
+        return list(range(1, n_div + 1))
+
     def _div_shelf_sig(plan: AssemblyPlan, flip: bool) -> list[tuple]:
         out = []
         for pm in plan.panels:
             if pm.canonical != "column_divider":
                 continue
-            for r in pm.rows:
-                if r.kind != "face":
-                    continue
-                fs = r.face_side
-                if flip:
-                    fs = ("right face" if fs == "left face"
-                          else "left face" if fs == "right face" else fs)
-                out.append((fs, round(r.offset, 1)))
+            ds = _div_indices(pm)
+            for d in ds:
+                d_key = (n_div + 1 - d) if flip else d
+                for r in pm.rows:
+                    if r.kind != "face":
+                        continue
+                    fs = r.face_side
+                    if flip:
+                        fs = ("right face" if fs == "left face"
+                              else "left face" if fs == "right face" else fs)
+                    out.append((d_key, fs, round(r.offset, 1)))
         return sorted(out)
 
     if _div_shelf_sig(a, flip=True) != _div_shelf_sig(b, flip=False):
@@ -2001,27 +2090,34 @@ def _find_mirror_sources(plans: list[AssemblyPlan]) -> dict[int, int]:
 def _project_registration(plans: list[AssemblyPlan]) -> Optional[dict]:
     """Pick the richest 10 mm registration explainer across the whole project."""
     rank = {"divider": 3, "shelf": 2, "corner": 1}
-    best = None
+    best_plan: Optional[AssemblyPlan] = None
     best_score = -1
-    min_t = min(
-        (min(p.panel_thicknesses or (p.stock_thickness,)) for p in plans),
-        default=18.0,
-    )
-    max_div = 0
     for p in plans:
-        div_names = {j.edge_part for j in p.joints
-                     if j.edge_part.startswith("divider")}
-        max_div = max(max_div, len(div_names))
-        reg = _registration_scenes(p)
-        if reg is not None:
-            sc = rank.get(reg["case"], 0)
-            if sc > best_score:
-                best = reg
-                best_score = sc
-    if best is not None:
-        best = dict(best)
-        best["stock_thickness"] = float(min_t)
-        best["n_dividers"] = int(max_div)
+        case_info = _registration_case(p)
+        if case_info is None:
+            continue
+        sc = rank.get(case_info["case"], 0)
+        if sc > best_score:
+            best_plan = p
+            best_score = sc
+    if best_plan is None:
+        return None
+    best = _registration_scenes(best_plan)
+    if best is None:
+        return None
+    best = dict(best)
+    if best["case"] == "divider":
+        reg_t = float(best_plan.stock_thickness)
+    elif best["case"] == "shelf":
+        shelf_ts = [pm.stock_thickness for pm in best_plan.panels
+                    if pm.canonical in ("shelf", "floor") and pm.stock_thickness > 0]
+        reg_t = float(min(shelf_ts)) if shelf_ts else float(best_plan.stock_thickness)
+    else:
+        reg_t = float(min(best_plan.panel_thicknesses or (best_plan.stock_thickness,)))
+    div_names = {j.edge_part for j in best_plan.joints
+                 if j.edge_part.startswith("divider")}
+    best["stock_thickness"] = reg_t
+    best["n_dividers"] = len(div_names)
     return best
 
 
@@ -2029,17 +2125,35 @@ def _machine_setup_groups(
     plans: list[AssemblyPlan],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, list[tuple[str, str]]]]]:
     """Return ``(primary_rows, overrides)`` where ``overrides`` lists only
-    settings that differ from ``primary_rows`` for non-matching plans."""
+    settings that differ from ``primary_rows`` for non-matching plans.
+
+    Order-invariant: picks a deterministic primary (preferring non-miter
+    and modal setup) and diffs symmetrically so keys present only on the
+    primary emit ``"n/a"`` overrides on plans that lack them.
+    """
     if not plans:
         return [], []
-    # Pick the richest setup (prefer miter or multi-thickness if present, else first).
-    primary = plans[0]
-    prim_rows = _machine_rows(primary)
+    per_plan = [(p, _machine_rows(p)) for p in plans]
+    counts: dict[tuple[tuple[str, str], ...], int] = {}
+    for _p, rows in per_plan:
+        sig = tuple(rows)
+        counts[sig] = counts.get(sig, 0) + 1
+
+    # Prefer non-miter, then most frequent setup, then deterministic lex order.
+    non_miter = [(p, rows) for p, rows in per_plan if p.corner_style != "miter"]
+    pool = non_miter if non_miter else per_plan
+    _prim_plan, prim_rows = min(
+        pool,
+        key=lambda pr: (-counts[tuple(pr[1])], tuple(pr[1])),
+    )
     prim_dict = dict(prim_rows)
     overrides: list[tuple[str, list[tuple[str, str]]]] = []
-    for p in plans[1:]:
-        rows = _machine_rows(p)
+    for p, rows in per_plan:
+        row_dict = dict(rows)
         diff = [(k, v) for k, v in rows if prim_dict.get(k) != v]
+        for k, _v in prim_rows:
+            if k not in row_dict:
+                diff.append((k, "n/a"))
         if diff:
             overrides.append((p.cabinet_name, diff))
     return prim_rows, overrides
@@ -2100,16 +2214,23 @@ def _dedupe_project_steps(plans: list[AssemblyPlan]) -> tuple[list[dict], list[t
                 if title == "Mark every joint":
                     diff_parts.append(f"{len(p0.joints)} joints")
                 elif title.startswith("DRY FIT"):
-                    diff_parts.append(f"{p0.dry_fit_tenons_needed} PETG dry-fit tenons")
+                    diff_parts.append(
+                        f"{p0.dry_fit_tenons_needed} PETG dry-fit tenons ({p0.size_key})")
                 elif title == "Cut the face mortises" and "Face rows on:" in st.body:
                     diff_parts.append("Face rows on:" + st.body.split("Face rows on:", 1)[1])
                 else:
                     diff_parts.append(st.body)
             if st.checklist != primary_step.checklist:
                 prim_set = set(primary_step.checklist)
+                st_set = set(st.checklist)
                 extra_items = [c for c in st.checklist if c not in prim_set]
+                dropped_items = [c for c in primary_step.checklist if c not in st_set]
                 if extra_items:
-                    diff_parts.append(" · ".join(extra_items))
+                    if title == "Glue up in stages" and dropped_items:
+                        diff_parts.append(
+                            "Replaces Stage 1/2 above: " + " · ".join(extra_items))
+                    else:
+                        diff_parts.append(" · ".join(extra_items))
             if diff_parts:
                 deltas.append((cabs, " — ".join(diff_parts)))
 
@@ -2142,7 +2263,13 @@ def _project_drawer_boxes(
     buckets: dict[tuple, dict] = {}
     order: list[tuple] = []
     all_boxes: list[DrawerBoxPlan] = []
-    prefinished = any(p.drawer_box_prefinished for p in plans)
+    pf_flags = {bool(p.drawer_box_prefinished) for p in plans if p.drawer_boxes}
+    if pf_flags == {True}:
+        prefinished = "all"
+    elif pf_flags == {False} or not pf_flags:
+        prefinished = "none"
+    else:
+        prefinished = "mixed"
 
     for plan in plans:
         if not plan.drawer_boxes:
@@ -2157,6 +2284,9 @@ def _project_drawer_boxes(
                 b.bottom_length, b.bottom_width, b.bottom_thickness,
                 b.box_width, b.box_depth, b.box_inside_width,
                 b.opening_width, b.opening_height, b.slide_key, b.part_ids,
+                b.joinery, round(b.lip, 2), round(b.engagement, 2),
+                round(b.dado_depth, 2), round(b.dado_inset, 2),
+                b.back_machining,
             )
             if key not in buckets:
                 buckets[key] = {
@@ -2241,6 +2371,9 @@ def _load_face_mortise_card(
     stock_thickness: float = 18.0,
     mirror_pair: bool = False,
     bench_face_label: str = "",
+    side_hand: str = "",
+    only_face_side: str = "",
+    back_capture_stop_margin: float = 0.0,
 ):
     """Build a true-proportion 3D Face-Mortise Action Card when available."""
     try:
@@ -2254,6 +2387,9 @@ def _load_face_mortise_card(
         stock_thickness=stock_thickness,
         mirror_pair=mirror_pair,
         bench_face_label=bench_face_label,
+        side_hand=side_hand,
+        only_face_side=only_face_side,
+        back_capture_stop_margin=back_capture_stop_margin,
     )
 
 
@@ -2334,11 +2470,12 @@ def _build_pass1_edge_cards(
     plan: AssemblyPlan,
     schedule: list[dict],
 ) -> list[dict]:
-    """Build the 1 (or 2 when mixing 45° miter corners + 90° butt interior
-    panels) Pass 1 3D Edge-Plunge Action Cards for ``plan``."""
+    """Build Pass 1 3D Edge-Plunge Action Cards for ``plan`` — one per
+    distinct setup (45° miter, 90° standard >= 15 mm, and each distinct
+    thin-stock < 15 mm centred t/2 setting)."""
     cards: list[dict] = []
     has_miter = any(r["is_miter"] for r in schedule)
-    has_butt = any(not r["is_miter"] for r in schedule)
+    butt_rows = [r for r in schedule if not r["is_miter"]]
 
     if has_miter:
         mp = plan.miter_placement
@@ -2362,43 +2499,72 @@ def _build_pass1_edge_cards(
         cards.append({
             "key": key,
             "kind": "miter",
+            "ref_offset": DF500_BASE_HEIGHT_MM,
             "title": "45° miter ends — fence tilted 45° on bevel",
             "diagram": diag,
         })
 
-    if has_butt:
-        butt_ts = [r["stock_thickness"] for r in schedule if not r["is_miter"]]
-        min_bt = min(butt_ts) if butt_ts else plan.stock_thickness
-        thin = 0.0 < min_bt < BASE_REF_MIN_THICKNESS_MM
-        ref_off = _ref_offset(min_bt)
-        key = (
-            plan.positions, round(plan.span, 1), plan.size_key, False,
-            round(ref_off, 1), thin,
-        )
-        diag = _load_edge_mortise_card(
-            positions=plan.positions,
-            span=plan.span,
-            ref_offset_mm=ref_off,
-            domino_size=plan.size_key,
-            thin_stock=thin,
-            miter=False,
-        )
-        lbl = (f"90° butt ends — centred t/2 ({ref_off:g} mm) thin stock"
-               if thin else
-               f"90° butt ends — fence / 0-offset plate @ {ref_off:g} mm")
-        cards.append({
-            "key": key,
-            "kind": "butt",
-            "title": lbl,
-            "diagram": diag,
+    if butt_rows:
+        std_rows = [
+            r for r in butt_rows
+            if r["stock_thickness"] >= BASE_REF_MIN_THICKNESS_MM
+        ]
+        thin_ts = sorted({
+            round(r["stock_thickness"], 1)
+            for r in butt_rows
+            if 0.0 < r["stock_thickness"] < BASE_REF_MIN_THICKNESS_MM
         })
+        if std_rows:
+            ref_off = DF500_BASE_HEIGHT_MM
+            key = (
+                plan.positions, round(plan.span, 1), plan.size_key, False,
+                round(ref_off, 1), False,
+            )
+            diag = _load_edge_mortise_card(
+                positions=plan.positions,
+                span=plan.span,
+                ref_offset_mm=ref_off,
+                domino_size=plan.size_key,
+                thin_stock=False,
+                miter=False,
+            )
+            cards.append({
+                "key": key,
+                "kind": "butt",
+                "ref_offset": ref_off,
+                "title": f"90° butt ends — fence / 0-offset plate @ {ref_off:g} mm",
+                "diagram": diag,
+            })
+        for thin_t in thin_ts:
+            ref_off = _ref_offset(thin_t)
+            key = (
+                plan.positions, round(plan.span, 1), plan.size_key, False,
+                round(ref_off, 1), True,
+            )
+            diag = _load_edge_mortise_card(
+                positions=plan.positions,
+                span=plan.span,
+                ref_offset_mm=ref_off,
+                domino_size=plan.size_key,
+                thin_stock=True,
+                miter=False,
+            )
+            cards.append({
+                "key": key,
+                "kind": "butt_thin",
+                "ref_offset": ref_off,
+                "title": (
+                    f"90° butt ends ({thin_t:g} mm thin stock) — "
+                    f"centred t/2 ({ref_off:g} mm)"
+                ),
+                "diagram": diag,
+            })
 
     return cards
 
 
 def _normalized_face_rows(pm: PanelMortiseMap) -> tuple:
-    """Face-row signature ignoring ``face_side`` so identical ``bottom`` (top
-    face) and ``top`` (underside) panels pair into ONE generous 3D card."""
+    """Face-row signature including ``face_side``."""
     return tuple(
         (
             r.label,
@@ -2408,6 +2574,7 @@ def _normalized_face_rows(pm: PanelMortiseMap) -> tuple:
             r.layout_line,
             r.batten_offset,
             r.batten_side,
+            r.face_side,
         )
         for r in pm.rows
         if r.kind == "face"
@@ -2415,40 +2582,51 @@ def _normalized_face_rows(pm: PanelMortiseMap) -> tuple:
 
 
 def _can_pair_bottom_top(bot: PanelMortiseMap, top: PanelMortiseMap) -> bool:
-    """Return True when ``bottom`` and ``top`` share identical outlines,
-    thickness, back capture, and face-mortise layout so one paired 3D card
-    covers both."""
-    if bot.canonical != "bottom" or top.canonical != "top":
-        return False
-    f_bot = _normalized_face_rows(bot)
-    if not f_bot or f_bot != _normalized_face_rows(top):
-        return False
-    return (
-        round(bot.draw_width, 1) == round(top.draw_width, 1)
-        and round(bot.draw_height, 1) == round(top.draw_height, 1)
-        and round(bot.stock_thickness, 1) == round(top.stock_thickness, 1)
-        and bot.back_capture_tag == top.back_capture_tag
-    )
+    """Always False: ``bottom`` (TOP FACE UP) has cabinet-left on bench-left,
+    whereas ``top`` (UNDERSIDE UP with FRONT toward the builder) rotates 180°
+    around the front-to-back axis so cabinet-left lands on bench-RIGHT.
+    Sharing one unflipped card is a physical reflection trap (det = -1)."""
+    return False
+
+
+def _filter_face_rows_for_card(
+    pm: PanelMortiseMap,
+    *,
+    side_hand: str = "",
+    only_face_side: str = "",
+) -> list[MortiseRow]:
+    """Filter ``pm`` face rows to match a handed side or single divider face."""
+    face_rows = [r for r in pm.rows if r.kind == "face"]
+    if side_hand == "left":
+        face_rows = [r for r in face_rows if "right side only" not in r.label]
+    elif side_hand == "right":
+        face_rows = [r for r in face_rows if "left side only" not in r.label]
+    if only_face_side:
+        face_rows = [r for r in face_rows if r.face_side == only_face_side]
+    return face_rows
 
 
 def _face_card_specs(
     pm: PanelMortiseMap,
     paired_pm: Optional[PanelMortiseMap] = None,
     bench_face_label: str = "",
+    *,
+    side_hand: str = "",
+    only_face_side: str = "",
 ) -> list[str]:
     """Concise, non-redundant bench callouts for a Pass 2 Face-Mortise card."""
     specs: list[str] = [
         f"Dims: {pm.draw_width:g} × {pm.draw_height:g} mm "
         f"({_inch(pm.draw_width)}\" × {_inch(pm.draw_height)}\")",
     ]
+    face_rows = _filter_face_rows_for_card(
+        pm, side_hand=side_hand, only_face_side=only_face_side)
     if bench_face_label:
         specs.append(f"Bench face up: {bench_face_label}")
     else:
-        face_sides = sorted({r.face_side for r in pm.rows
-                             if r.kind == "face" and r.face_side})
+        face_sides = sorted({r.face_side for r in face_rows if r.face_side})
         if face_sides:
             specs.append(f"Bench face up: {', '.join(face_sides).upper()}")
-    face_rows = [r for r in pm.rows if r.kind == "face"]
     mid_parts = []
     end_parts = []
     for r in face_rows:
@@ -2458,15 +2636,31 @@ def _face_card_specs(
                 f"{short}: batten {r.batten_side} @ {r.batten_offset:g} mm "
                 f"(slot {r.offset:g})")
         elif r.batten_side == "end":
-            end_parts.append(f"{short} flush ({r.offset:g} mm)")
+            if (r.batten_offset is not None
+                    and abs(r.batten_offset - (r.layout_line or 0.0)) > 0.05):
+                shift = abs(r.batten_offset - (r.layout_line or 0.0))
+                end_parts.append(
+                    f"{short}: spacer {shift:g} mm past end -> slot {r.offset:g} mm"
+                )
+            else:
+                end_parts.append(f"{short} flush ({r.offset:g} mm)")
     if mid_parts:
         specs.append("Battens: " + " · ".join(mid_parts))
     if end_parts:
-        specs.append("End-flush rows: " + " · ".join(end_parts))
+        specs.append("End rows: " + " · ".join(end_parts))
     if pm.back_capture_tag:
         specs.append(f"Rear capture: {pm.back_capture_tag}")
-    if "mirror" in pm.panel.lower():
-        specs.append("Mirrored pair — mark L and R before plunging.")
+    if side_hand == "left":
+        specs.append("LEFT side — INNER face up, BOTTOM on bench-right.")
+    elif side_hand == "right":
+        specs.append("RIGHT side — INNER face up, BOTTOM on bench-left.")
+    elif "mirror" in pm.panel.lower():
+        if any(r.batten_offset is not None
+               and abs(r.batten_offset - (r.layout_line or 0.0)) > 0.05
+               for r in face_rows if r.batten_side == "end"):
+            specs.append("Both L & R sides: end rows only (thin-stock spacer) — mark L and R before plunging.")
+        else:
+            specs.append("Both L & R sides: end-flush top/bottom rows only — mark L and R before plunging.")
     if "Dims are FINISHED" in pm.note:
         specs.append("Dims are FINISHED (front hardwood band already trimmed).")
     return specs
@@ -2476,6 +2670,8 @@ def _face_card_extra_notes(
     pm: PanelMortiseMap,
     paired_pm: Optional[PanelMortiseMap] = None,
     bench_face_label: str = "",
+    *,
+    side_hand: str = "",
 ) -> list[str]:
     """Only non-redundant notes NOT already printed inside the 3D face card."""
     notes: list[str] = []
@@ -2485,8 +2681,14 @@ def _face_card_extra_notes(
             notes.append(f"Part IDs: {' / '.join(pids)}")
     elif pm.part_id:
         notes.append(f"Part ID: {pm.part_id}")
-    if "mirror" in pm.panel.lower():
-        notes.append("Mirrored pair — mark L and R before plunging.")
+    if not side_hand and "mirror" in pm.panel.lower():
+        face_rows = [r for r in pm.rows if r.kind == "face"]
+        if any(r.batten_offset is not None
+               and abs(r.batten_offset - (r.layout_line or 0.0)) > 0.05
+               for r in face_rows if r.batten_side == "end"):
+            notes.append("Both L & R sides: end rows with thin-stock spacer — mark L and R before plunging.")
+        else:
+            notes.append("Both L & R sides: end-flush top/bottom rows only — mark L and R before plunging.")
     if "Dims are FINISHED" in pm.note:
         notes.append("Dims are FINISHED (front hardwood band already trimmed).")
     return notes
@@ -2497,9 +2699,16 @@ def _group_face_mortise_cards(
     seen_panels: dict[tuple, str],
     mirror_pair: bool = False,
 ) -> tuple[list[dict], dict[str, list[str]]]:
-    """Build Pass 2 Face-Mortise 3D cards ONLY for panels carrying face rows,
-    combining identical ``bottom + top`` pairs and cross-referencing panels
-    already drawn for an earlier cabinet in the project."""
+    """Build Pass 2 Face-Mortise 3D cards ONLY for panels carrying face rows:
+    - ``bottom`` (TOP FACE UP) and ``top`` (UNDERSIDE UP, flipped) are always
+      emitted as TWO separate cards (never paired on one unflipped card).
+    - ``side`` panels with mid-panel shelves/floors OR asymmetric L/R rows emit
+      TWO handed cards (``Left side`` + ``Right side``); plain end-flush sides
+      emit one clean card.
+    - Dual-face ``column_divider`` panels (rows on both left & right faces)
+      emit TWO separate handed cards (``left face`` + ``right face``).
+    - Panels already drawn for an earlier cabinet in the project are
+      cross-referenced instead of redrawn."""
     unique_face: list[PanelMortiseMap] = []
     reused_by_src: dict[str, list[str]] = {}
     for pm in plan.panels:
@@ -2513,53 +2722,69 @@ def _group_face_mortise_cards(
             seen_panels[k] = plan.cabinet_name
             unique_face.append(pm)
 
-    bot = next((p for p in unique_face if p.canonical == "bottom"), None)
-    top = next((p for p in unique_face if p.canonical == "top"), None)
-    pair_bt = (bot is not None and top is not None
-               and _can_pair_bottom_top(bot, top))
-
     cards: list[dict] = []
     for pm in unique_face:
-        if pair_bt and pm is top:
-            continue
         t_mm = pm.stock_thickness or plan.stock_thickness
         ref_off = _ref_offset(t_mm)
-        if pair_bt and pm is bot:
-            assert top is not None
-            b_pid = bot.part_id
-            t_pid = top.part_id
-            if b_pid and t_pid:
-                face_lbl = f"Bottom ({b_pid}): TOP FACE UP · Top ({t_pid}): UNDERSIDE UP"
-                title = f"bottom + top · {b_pid} / {t_pid}"
-            else:
-                face_lbl = "Bottom: TOP FACE UP · Top: UNDERSIDE UP"
-                title = "bottom + top"
-            diag = _load_face_mortise_card(
-                bot,
-                paired_panel=top,
-                ref_offset_mm=ref_off,
-                stock_thickness=t_mm,
-                mirror_pair=mirror_pair,
-                bench_face_label=face_lbl,
+        pid_txt = f" · {pm.part_id}" if pm.part_id else ""
+        face_rows = [r for r in pm.rows if r.kind == "face"]
+
+        if pm.canonical == "side":
+            stop_margin = (
+                max(0.0, t_mm - plan.back_capture_engagement)
+                if (plan.back_capture in ("rabbet", "dado", "half_lap")
+                    and plan.back_capture_engagement > 0.0)
+                else 0.0
             )
-            cards.append({
-                "title": title,
-                "canonical": "bottom_top",
-                "diagram": diag,
-                "pm": bot,
-                "paired_pm": top,
-                "bench_face_label": face_lbl,
-                "specs": _face_card_specs(bot, top, face_lbl),
-                "extra_notes": _face_card_extra_notes(bot, top, face_lbl),
-                "is_wide": (diag.width > 300.0) if diag is not None else True,
-            })
-        else:
-            pid_txt = f" · {pm.part_id}" if pm.part_id else ""
+            has_mid = any(
+                r.batten_offset is not None and r.batten_side != "end"
+                for r in face_rows
+            )
+            has_asym = any(
+                ("left side only" in r.label) or ("right side only" in r.label)
+                for r in face_rows
+            )
+            if has_mid or has_asym:
+                for hand, hand_lbl, title_prefix in (
+                    ("left", "Left side · INNER UP", "Left side"),
+                    ("right", "Right side · INNER UP", "Right side"),
+                ):
+                    diag = _load_face_mortise_card(
+                        pm,
+                        ref_offset_mm=ref_off,
+                        stock_thickness=t_mm,
+                        mirror_pair=mirror_pair,
+                        bench_face_label=hand_lbl,
+                        side_hand=hand,
+                        back_capture_stop_margin=stop_margin,
+                    )
+                    cards.append({
+                        "title": f"{title_prefix}{pid_txt}",
+                        "canonical": pm.canonical,
+                        "diagram": diag,
+                        "pm": pm,
+                        "paired_pm": None,
+                        "bench_face_label": hand_lbl,
+                        "side_hand": hand,
+                        "only_face_side": "",
+                        "specs": _face_card_specs(
+                            pm, bench_face_label=hand_lbl, side_hand=hand),
+                        "extra_notes": _face_card_extra_notes(
+                            pm, bench_face_label=hand_lbl, side_hand=hand),
+                        "is_wide": (
+                            (diag.width > 300.0)
+                            if diag is not None
+                            else (pm.draw_width >= 700.0)
+                        ),
+                    })
+                continue
+
             diag = _load_face_mortise_card(
                 pm,
                 ref_offset_mm=ref_off,
                 stock_thickness=t_mm,
                 mirror_pair=mirror_pair,
+                back_capture_stop_margin=stop_margin,
             )
             cards.append({
                 "title": f"{pm.panel}{pid_txt}",
@@ -2568,6 +2793,8 @@ def _group_face_mortise_cards(
                 "pm": pm,
                 "paired_pm": None,
                 "bench_face_label": "",
+                "side_hand": "",
+                "only_face_side": "",
                 "specs": _face_card_specs(pm),
                 "extra_notes": _face_card_extra_notes(pm),
                 "is_wide": (
@@ -2576,9 +2803,70 @@ def _group_face_mortise_cards(
                     else (pm.draw_width >= 700.0)
                 ),
             })
+            continue
 
-    # Order: full-width cards first (e.g. bottom + top), then compact cards
-    # grouped so same-canonical pairs (e.g. divider 1 + divider 2) sit 2-up.
+        if pm.canonical == "column_divider":
+            div_faces = {r.face_side for r in face_rows if r.face_side}
+            if "left face" in div_faces and "right face" in div_faces:
+                for fside, flbl in (
+                    ("left face", "LEFT FACE UP"),
+                    ("right face", "RIGHT FACE UP"),
+                ):
+                    diag = _load_face_mortise_card(
+                        pm,
+                        ref_offset_mm=ref_off,
+                        stock_thickness=t_mm,
+                        mirror_pair=mirror_pair,
+                        bench_face_label=flbl,
+                        only_face_side=fside,
+                    )
+                    cards.append({
+                        "title": f"{pm.panel} — {fside}{pid_txt}",
+                        "canonical": pm.canonical,
+                        "diagram": diag,
+                        "pm": pm,
+                        "paired_pm": None,
+                        "bench_face_label": flbl,
+                        "side_hand": "",
+                        "only_face_side": fside,
+                        "specs": _face_card_specs(
+                            pm, bench_face_label=flbl, only_face_side=fside),
+                        "extra_notes": _face_card_extra_notes(
+                            pm, bench_face_label=flbl),
+                        "is_wide": (
+                            (diag.width > 300.0)
+                            if diag is not None
+                            else (pm.draw_width >= 700.0)
+                        ),
+                    })
+                continue
+
+        diag = _load_face_mortise_card(
+            pm,
+            ref_offset_mm=ref_off,
+            stock_thickness=t_mm,
+            mirror_pair=mirror_pair,
+        )
+        cards.append({
+            "title": f"{pm.panel}{pid_txt}",
+            "canonical": pm.canonical,
+            "diagram": diag,
+            "pm": pm,
+            "paired_pm": None,
+            "bench_face_label": "",
+            "side_hand": "",
+            "only_face_side": "",
+            "specs": _face_card_specs(pm),
+            "extra_notes": _face_card_extra_notes(pm),
+            "is_wide": (
+                (diag.width > 300.0)
+                if diag is not None
+                else (pm.draw_width >= 700.0)
+            ),
+        })
+
+    # Order: full-width cards first (e.g. bottom, top), then compact cards
+    # grouped so same-canonical pairs (Left/Right side, dual-face divider) sit 2-up.
     wide = [c for c in cards if c["is_wide"]]
     compact = [c for c in cards if not c["is_wide"]]
     if len(compact) > 2:
@@ -2638,6 +2926,10 @@ def _row_callout_lines(row: MortiseRow) -> tuple[str, str]:
         l2 = f"BATTEN {row.batten_side} · slot {row.offset:g}{side_hint}"
         return l1, l2
     if row.batten_side == "end":
+        if (row.batten_offset is not None
+                and abs(row.batten_offset - (row.layout_line or 0.0)) > 0.05):
+            shift = abs(row.batten_offset - (row.layout_line or 0.0))
+            return f"{short} · spacer {shift:g} mm past end", f"slot {row.offset:g} mm"
         return f"{short} · END", f"slot {row.offset:g} mm"
     return short, f"slot {row.offset:g} mm"
 
@@ -3117,6 +3409,15 @@ def generate_assembly_html(
         "drawers": "Drawer Box Assembly",
     }[sec]
 
+    subtitle_html = (
+        f"<p class='sub'>Generated {date.today().isoformat()} · drawer-box "
+        "project batch · dimensions in <b>mm (in)</b>.</p>"
+        if sec == "drawers" else
+        f"<p class='sub'>Generated {date.today().isoformat()} · floating-tenon "
+        "(Festool Domino) construction · dimensions in <b>mm (in)</b> · DF 500 "
+        "settings in <b>mm</b> · all mortise centres measured from the "
+        "<b>FRONT edge</b>.</p>"
+    )
     out: list[str] = [
         "<!DOCTYPE html><html><head>",
         '<meta charset="utf-8">',
@@ -3124,10 +3425,7 @@ def generate_assembly_html(
         f"<style>{css}</style>",
         "</head><body>",
         f"<h1>{title_prefix} — {escape(project_name)}</h1>",
-        f"<p class='sub'>Generated {date.today().isoformat()} · floating-tenon "
-        "(Festool Domino) construction · dimensions in <b>mm (in)</b> · DF 500 "
-        "settings in <b>mm</b> · all mortise centres measured from the "
-        "<b>FRONT edge</b>.</p>",
+        subtitle_html,
     ]
 
     # ── PART I — CARCASS ──────────────────────────────────────────────────
@@ -3261,7 +3559,7 @@ def generate_assembly_html(
                 out.append(
                     f"<div class='xref'><b>Mirrors {escape(src_name)}</b> — "
                     "follow the same visual assembly sequence mirrored L↔R. "
-                    "Use the dedicated bottom + top face-mortise card below "
+                    "Use the dedicated bottom and top face-mortise cards below "
                     "(exact LEFT-face batten lines differ by the DF 500 10 mm offset).</div>")
             elif plan.step_diagrams:
                 out.append("<h3>Visual assembly sequence</h3>")
@@ -3282,12 +3580,34 @@ def generate_assembly_html(
             p1_cards = _build_pass1_edge_cards(plan, schedule)
             is_miter_cab = plan.corner_style == "miter"
             pos_txt = ", ".join(f"{x:.0f}" for x in plan.positions)
-            p1_title = (
-                "Pass 1 — Edge &amp; 45° miter mortising (fence tilted 45° on corners"
-                + (" · 90° @ 10 mm on interior ends)" if any(not r["is_miter"] for r in schedule) else ")")
-                if is_miter_cab else
-                f"Pass 1 — Edge mortising (fence / 0-offset plate @ {_ref_offset(plan.stock_thickness):g} mm, 90°)"
-            )
+            has_std_butt = any(c["kind"] == "butt" for c in p1_cards)
+            has_thin_butt = any(c["kind"] == "butt_thin" for c in p1_cards)
+            if is_miter_cab:
+                interior_note = (
+                    " · 90° @ 10 mm &amp; thin-stock t/2 interior ends)"
+                    if (has_std_butt and has_thin_butt) else
+                    " · 90° @ 10 mm on interior ends)"
+                    if has_std_butt else
+                    " · 90° centred t/2 on thin interior ends)"
+                    if has_thin_butt else ")"
+                )
+                p1_title = (
+                    "Pass 1 — Edge &amp; 45° miter mortising "
+                    f"(fence tilted 45° on corners{interior_note}"
+                )
+            elif has_std_butt and has_thin_butt:
+                p1_title = (
+                    "Pass 1 — Edge mortising (90° @ 10 mm standard · "
+                    "centred t/2 on thin stock)"
+                )
+            else:
+                p1_ref = (
+                    p1_cards[0]["ref_offset"] if p1_cards
+                    else _ref_offset(plan.stock_thickness)
+                )
+                p1_title = (
+                    f"Pass 1 — Edge mortising (fence / 0-offset plate @ {p1_ref:g} mm, 90°)"
+                )
             out.append(
                 f"<div class='pass-hdr{' miter' if is_miter_cab else ''}'>"
                 f"{p1_title}</div>")
@@ -3308,7 +3628,7 @@ def generate_assembly_html(
                     f"<div class='xref'><b>Same Pass 1 edge-plunge setup as "
                     f"{escape(', '.join(reused_p1_srcs))}</b> — batch the panels "
                     "below on the same fence/plate setting.</div>")
-            elif len(fresh_p1) == 2:
+            elif len(fresh_p1) >= 2:
                 out.append("<div class='pass1-top two-cards'>")
                 for ec in fresh_p1:
                     out.append("<div class='map'>")
@@ -3333,9 +3653,10 @@ def generate_assembly_html(
                         f"<b>{mp.from_heel:.1f} mm</b> from HEEL "
                         f"({mp.show_face_wall:.1f} mm show wall).</li>")
                 else:
+                    ec_ref = ec.get("ref_offset", _ref_offset(plan.stock_thickness))
                     out.append(
                         f"<li><b>Fence / plate:</b> 90° @ "
-                        f"<b>{_ref_offset(plan.stock_thickness):g} mm</b> "
+                        f"<b>{ec_ref:g} mm</b> "
                         "(or 0-offset Domiplate) on each panel's REF FACE.</li>")
                 out.append(
                     f"<li><b>Cutter &amp; plunge:</b> {plan.size.tenon_thickness:g} mm · "
@@ -3522,12 +3843,7 @@ def generate_assembly_html(
                         if b.box_inside_width else "")
             slide_td = ""
             if mixed_slides:
-                from .hardware import get_slide
-                try:
-                    sn = get_slide(b.slide_key).name
-                except Exception:
-                    sn = b.slide_key
-                slide_td = f"<td>{escape(sn)}</td>"
+                slide_td = f"<td>{escape(_slide_label(b.slide_key))}</td>"
             out.append(
                 f"<tr><td>{who}</td><td class='mm'>×{row['qty']}</td>"
                 f"<td class='mm'>{b.side_length:g} × {b.side_height:g} × "
@@ -3574,20 +3890,8 @@ def generate_assembly_html(
 def _pdf_safe(text: str) -> str:
     """Replace non-WinAnsi Unicode symbols so standard PDF Helvetica never
     emits missing-glyph black boxes."""
-    return (
-        text.replace("\u2194", "<->")   # ↔
-            .replace("\u2192", "->")    # →
-            .replace("\u2190", "<-")    # ←
-            .replace("\u2191", "^")     # ↑
-            .replace("\u2265", ">=")    # ≥
-            .replace("\u2264", "<=")    # ≤
-            .replace("\u2212", "-")     # −
-            .replace("\u2610", "[ ]")   # ☐ (drawn as vector box instead)
-            .replace("\u25cf", "*")     # ●
-            .replace("\u25cb", "o")     # ○
-            .replace("\u25a0", "#")     # ■
-            .replace("\u25d7", "*")     # ◗
-    )
+    from .assembly_diagrams import _pdf_safe_text
+    return _pdf_safe_text(text)
 
 
 def generate_assembly_pdf(
@@ -4143,14 +4447,6 @@ def generate_assembly_pdf(
                     c.drawString(xx + 4, Y((y1 + y2) / 2) - 3,
                                  _pdf_safe(label))
 
-    def _map_card(pm: PanelMortiseMap, w: float, h: float) -> list:
-        pid_txt = f" · {pm.part_id}" if pm.part_id else ""
-        hdr = _Paragraph(f"<b>{pe(pm.panel)}{pe(pid_txt)}</b>", diag_title_sty)
-        items = [hdr, _MapFlowable(pm, w, h)]
-        if pm.note:
-            items.append(_Paragraph(pe(pm.note), small_note))
-        return items
-
     mirrors = _find_mirror_sources(plans)
 
     title_prefix = {
@@ -4168,10 +4464,15 @@ def generate_assembly_pdf(
     story: list = []
     story.append(_Paragraph(
         f"{pe(title_prefix)} — {pe(project_name)}", title_sty))
-    story.append(_Paragraph(
-        pe(f"Generated {date.today().isoformat()} · floating-tenon (Festool "
-           "Domino) · dims in mm (in) · DF 500 settings in mm · all mortises "
-           "measured from the FRONT edge."), norm))
+    pdf_sub = (
+        f"Generated {date.today().isoformat()} · drawer-box project batch · "
+        "dims in mm (in)."
+        if sec == "drawers" else
+        f"Generated {date.today().isoformat()} · floating-tenon (Festool "
+        "Domino) · dims in mm (in) · DF 500 settings in mm · all mortises "
+        "measured from the FRONT edge."
+    )
+    story.append(_Paragraph(pe(pdf_sub), norm))
     story.append(_Spacer(1, 2 * _rl_mm))
 
     # ── PART I — CARCASS ──────────────────────────────────────────────────
@@ -4340,7 +4641,7 @@ def generate_assembly_pdf(
                     _Paragraph(
                         pe(f"Mirrors {src_name} — follow the same visual "
                            "assembly sequence mirrored L<->R. Use the dedicated "
-                           "bottom + top face-mortise card below (exact LEFT-face "
+                           "bottom and top face-mortise cards below (exact LEFT-face "
                            "batten lines differ by the DF 500 10 mm offset)."),
                         norm),
                 ], border_hex="#1b4f72", bg_hex="#eef4f8"))
@@ -4387,14 +4688,34 @@ def generate_assembly_pdf(
             p1_cards = _build_pass1_edge_cards(plan, schedule)
             is_miter_cab = plan.corner_style == "miter"
             pos_txt = ", ".join(f"{x:.0f}" for x in plan.positions)
-            p1_title = (
-                "Pass 1 — Edge & 45° miter mortising (45° miter corners"
-                + (" · 90° @ 10 mm interior ends)"
-                   if any(not r["is_miter"] for r in schedule) else ")")
-                if is_miter_cab else
-                f"Pass 1 — Edge mortising (fence / 0-offset plate @ "
-                f"{_ref_offset(plan.stock_thickness):g} mm, 90°)"
-            )
+            has_std_butt = any(c["kind"] == "butt" for c in p1_cards)
+            has_thin_butt = any(c["kind"] == "butt_thin" for c in p1_cards)
+            if is_miter_cab:
+                interior_note = (
+                    " · 90° @ 10 mm & thin-stock t/2 interior ends)"
+                    if (has_std_butt and has_thin_butt) else
+                    " · 90° @ 10 mm interior ends)"
+                    if has_std_butt else
+                    " · 90° centred t/2 thin interior ends)"
+                    if has_thin_butt else ")"
+                )
+                p1_title = (
+                    "Pass 1 — Edge & 45° miter mortising "
+                    f"(45° miter corners{interior_note}"
+                )
+            elif has_std_butt and has_thin_butt:
+                p1_title = (
+                    "Pass 1 — Edge mortising (90° @ 10 mm standard · "
+                    "centred t/2 on thin stock)"
+                )
+            else:
+                p1_ref = (
+                    p1_cards[0]["ref_offset"] if p1_cards
+                    else _ref_offset(plan.stock_thickness)
+                )
+                p1_title = (
+                    f"Pass 1 — Edge mortising (fence / 0-offset plate @ {p1_ref:g} mm, 90°)"
+                )
             pass1_flows: list = [
                 _Spacer(1, 1.5 * _rl_mm),
                 _pass_banner(p1_title, "#8e44ad" if is_miter_cab else "#2471a3"),
@@ -4434,14 +4755,20 @@ def generate_assembly_pdf(
                     f"{pe(', '.join(reused_p1_srcs))}</b> — batch the panels "
                     "below on the same fence/plate setting.", norm))
                 pass1_flows.append(_Spacer(1, 0.8 * _rl_mm))
-            elif len(fresh_p1) == 2:
+            elif len(fresh_p1) >= 2:
                 half_w = CW / 2.0
-                row_cells = []
-                for ec in fresh_p1:
-                    fl = _diagram_natural(ec["diagram"], half_w - 4.0, 68.0 * _rl_mm)
-                    row_cells.append([fl] if fl is not None else [
-                        _Paragraph(f"<b>{pe(ec['title'])}</b>", diag_title_sty)])
-                p1t = _Table([row_cells], colWidths=[half_w, half_w])
+                grid_p1 = []
+                for p1_i in range(0, len(fresh_p1), 2):
+                    chunk = fresh_p1[p1_i:p1_i + 2]
+                    row_cells = []
+                    for ec in chunk:
+                        fl = _diagram_natural(ec["diagram"], half_w - 4.0, 68.0 * _rl_mm)
+                        row_cells.append([fl] if fl is not None else [
+                            _Paragraph(f"<b>{pe(ec['title'])}</b>", diag_title_sty)])
+                    if len(row_cells) == 1:
+                        row_cells.append("")
+                    grid_p1.append(row_cells)
+                p1t = _Table(grid_p1, colWidths=[half_w, half_w])
                 p1t.setStyle(_TableStyle([
                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("ALIGN", (0, 0), (-1, -1), "CENTER"),
@@ -4470,9 +4797,10 @@ def generate_assembly_pdf(
                         f"<b>{mp.from_heel:.1f} mm</b> from HEEL "
                         f"({mp.show_face_wall:.1f} mm show wall).", cell))
                 else:
+                    ec_ref = ec.get("ref_offset", _ref_offset(plan.stock_thickness))
                     right_cell.append(_Paragraph(
                         f"<b>Fence / plate:</b> 90° @ "
-                        f"<b>{_ref_offset(plan.stock_thickness):g} mm</b> "
+                        f"<b>{ec_ref:g} mm</b> "
                         "(or 0-offset Domiplate) on each panel's REF FACE.", cell))
                 right_cell.append(_Spacer(1, 0.9 * _rl_mm))
                 right_cell.append(_Paragraph(
@@ -4771,12 +5099,7 @@ def generate_assembly_pdf(
                 wc(f"{b.opening_width:g} × {b.opening_height:g}"),
             ]
             if mixed_slides:
-                from .hardware import get_slide
-                try:
-                    sn = get_slide(b.slide_key).name
-                except Exception:
-                    sn = b.slide_key
-                r_cells.append(wc(sn))
+                r_cells.append(wc(_slide_label(b.slide_key)))
             rows.append(r_cells)
         fracs = ((.19, .06, .13, .14, .13, .14, .10, .11)
                  if mixed_slides else

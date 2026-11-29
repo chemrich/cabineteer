@@ -216,30 +216,44 @@ _FRONT_COLOR = "#1f2933"
 
 # Helvetica / WinAnsi safe replacements for ReportLab PDF output
 _PDF_CHAR_MAP = str.maketrans({
-    "\u2192": "->",
-    "\u2190": "<-",
-    "\u2191": "^",
-    "\u2193": "v",
-    "\u2194": "<->",
-    "\u2265": ">=",
-    "\u2264": "<=",
-    "\u2610": "[ ]",
-    "\u2611": "[x]",
-    "\u25cf": "*",
-    "\u25ad": "[]",
-    "\u2717": "x",
-    "\u2022": "-",
+    "\u2192": "->",   # →
+    "\u2190": "<-",   # ←
+    "\u2191": "^",    # ↑
+    "\u2193": "v",    # ↓
+    "\u2194": "<->",  # ↔
+    "\u2265": ">=",   # ≥
+    "\u2264": "<=",   # ≤
+    "\u2212": "-",    # −
+    "\u2248": "~",    # ≈
+    "\u2010": "-",    # ‐
+    "\u2011": "-",    # ‑
+    "\u2012": "-",    # ‒
+    "\u2015": "-",    # ―
+    "\u2610": "[ ]",  # ☐
+    "\u2611": "[x]",  # ☑
+    "\u2713": "[x]",  # ✓
+    "\u2717": "x",    # ✗
+    "\u25cf": "*",    # ●
+    "\u25cb": "o",    # ○
+    "\u25a0": "#",    # ■
+    "\u25ad": "[]",   # ▭
+    "\u25d7": "*",    # ◗
+    "\u2022": "*",    # •
+    "\u2033": '"',    # ″
+    "\u2032": "'",    # ′
+    "\u2153": "1/3",  # ⅓
+    "\u2154": "2/3",  # ⅔
+    "\u215b": "1/8",  # ⅛
+    "\u215c": "3/8",  # ⅜
+    "\u215d": "5/8",  # ⅝
+    "\u215e": "7/8",  # ⅞
 })
 
 
 def _pdf_safe_text(text: str) -> str:
     """Convert any non-WinAnsi character so ReportLab Helvetica never draws boxes."""
     cleaned = text.translate(_PDF_CHAR_MAP)
-    try:
-        cleaned.encode("cp1252")
-        return cleaned
-    except UnicodeEncodeError:
-        return cleaned.encode("cp1252", errors="replace").decode("cp1252")
+    return cleaned.encode("cp1252", errors="replace").decode("cp1252")
 
 
 def _fmt_mm(val: float) -> str:
@@ -378,7 +392,6 @@ class _Solid3D:
     sort_bbox: AABB          # axis-aligned box in scene coords for topological sort
     style: str               # "ghost" | "active" | "back_active" | "tape"
     bevel_role: str = ""     # "", "side_L", "side_R", "bottom", "top" (for miter plane sort)
-    miter_corner_extents: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
 
 def _box_verts(bb: AABB) -> tuple[Vec3, ...]:
@@ -1435,6 +1448,7 @@ def _build_miter_fold_diagram(
     top_t: float,
     by_id: dict[str, Panel3D],
     id_map: Optional[dict[str, str]],
+    inner_panels: Sequence[Panel3D] = (),
 ) -> StepDiagram:
     """Dedicated miter-fold action diagram with tape hinges, fold & clamp arrows."""
     cam = _CANONICAL_CAM
@@ -1468,7 +1482,7 @@ def _build_miter_fold_diagram(
     tape_l_v = _box_verts(AABB(-tape_w * 0.7, 0.0, -tape_t, tape_w * 0.5, cab_d, 0.0))
     tape_r_v = _box_verts(AABB(cab_w - tape_w * 0.5, 0.0, -tape_t, cab_w + tape_w * 0.7, cab_d, 0.0))
 
-    solids = [
+    perim_solids = [
         _Solid3D("tape_L", "Tape hinge", tape_l_v, _verts_bbox(tape_l_v), "tape"),
         _Solid3D("tape_R", "Tape hinge", tape_r_v, _verts_bbox(tape_r_v), "tape"),
         _Solid3D("bottom", _short_panel_label(bot, id_map), bot_v, _verts_bbox(bot_v), "active"),
@@ -1476,8 +1490,15 @@ def _build_miter_fold_diagram(
         _Solid3D("side_R", _short_panel_label(sr, id_map), sr_v_folded, _verts_bbox(sr_v_folded), "active"),
         _Solid3D("top", _short_panel_label(top, id_map), top_v, _verts_bbox(top_v), "active"),
     ]
+    inner_solids = [
+        _Solid3D(
+            p.id, _short_panel_label(p, id_map),
+            _box_verts(p.bbox), p.bbox, "ghost",
+        )
+        for p in inner_panels
+    ]
 
-    all_pts = [v for s in solids for v in s.verts]
+    all_pts = [v for s in (perim_solids + inner_solids) for v in s.verts]
     to_canvas = _compute_canvas_transform(
         all_pts, cam, _CARCASS_W, _CARCASS_H,
         pad_left=32.0, pad_right=32.0, pad_top=24.0, pad_bottom=28.0,
@@ -1488,10 +1509,17 @@ def _build_miter_fold_diagram(
                  fill="#ffffff", stroke="#e2e8f0", stroke_width=0.7, rx=3.0),
     ]
 
-    # Sort back-to-front cleanly: tapes -> bottom -> side_R -> top -> side_L
-    order_rank = {"tape_R": 0, "tape_L": 1, "side_R": 2, "bottom": 3, "top": 4, "side_L": 5}
+    # Sort back-to-front cleanly: tapes -> side_R -> bottom -> depth-sorted inner -> top -> side_L
+    by_pid = {s.panel_id: s for s in perim_solids}
+    ordered_solids: list[_Solid3D] = [
+        by_pid["tape_R"], by_pid["tape_L"], by_pid["side_R"], by_pid["bottom"],
+    ]
+    if inner_solids:
+        ordered_solids.extend(_depth_sort_solids(inner_solids, cam))
+    ordered_solids.extend([by_pid["top"], by_pid["side_L"]])
+
     geom_boxes: list[tuple[float, float, float, float]] = []
-    for s in sorted(solids, key=lambda x: order_rank.get(x.panel_id, 9)):
+    for s in ordered_solids:
         s_prims, s_box = _project_solid_to_prims(s, cam, to_canvas)
         prims.extend(s_prims)
         geom_boxes.append(s_box)
@@ -1763,10 +1791,12 @@ def build_carcass_step_diagrams(
 
     # ── Topology 0: Mitered Corners ──────────────────────────────────────────
     if miter:
+        miter_inner: list[Panel3D] = []
         if dividers or between_div_horiz or outer_col_horiz:
             k = _next_idx()
             orient_up = _make_orient_fn("upright", cab_w, cab_h, cab_d)
-            inner = list(dividers) + list(between_div_horiz) + list(outer_col_horiz)
+            inner = list(dividers) + list(between_div_horiz) + list(outer_col_horiz) + list(global_horiz)
+            miter_inner = inner
             active_specs = [(p, (0.0, 0.0, exp_z), "active") for p in inner]
             guides = []
             arrows = []
@@ -1790,6 +1820,53 @@ def build_carcass_step_diagrams(
                 callout_panels=[(p, (0.0, 0.0, exp_z), "") for p in inner[:3]],
                 id_map=id_map,
             ))
+        elif global_horiz:
+            # Single-column mitered carcass with global shelf(ves) and/or door floor:
+            # seat horizontals onto side_L laid flat before folding the mitered perimeter!
+            k = _next_idx()
+            orient_sd = _make_orient_fn("side_down", cab_w, cab_h, cab_d)
+            lift_z = max(cab_w * 0.22, 105.0)
+            miter_inner = list(global_horiz)
+            active_specs = [(hp, (0.0, 0.0, lift_z), "active") for hp in global_horiz]
+            guides = []
+            arrows = []
+            for hp in global_horiz:
+                for gp in _contact_anchor_points(hp, side_L):
+                    guides.append((_v_add(orient_sd(gp), (0.0, 0.0, lift_z)), orient_sd(gp)))
+                hm = orient_sd((hp.bbox.x1, 0.0, 0.5 * (hp.bbox.z0 + hp.bbox.z1)))
+                arrows.append((_v_add(hm, (0.0, 0.0, lift_z * 1.05)), _v_add(hm, (0.0, 0.0, lift_z * 0.22))))
+            callouts_m: list[tuple[Panel3D, Vec3, str]] = [(side_L, (0.0, 0.0, 0.0), "")]
+            if len(global_horiz) == 1:
+                callouts_m.append((global_horiz[0], (0.0, 0.0, lift_z), ""))
+            else:
+                mid_sh = global_horiz[len(global_horiz) // 2]
+                if all(p.id.startswith("floor_") for p in global_horiz):
+                    mlbl = f"Floors (x{len(global_horiz)})"
+                elif any(p.id.startswith("floor_") for p in global_horiz):
+                    mlbl = f"Horizontals (x{len(global_horiz)})"
+                else:
+                    mlbl = f"Shelves (x{len(global_horiz)})"
+                callouts_m.append((mid_sh, (0.0, 0.0, lift_z), mlbl))
+            m_noun = (
+                "floor" if all(p.id.startswith("floor_") for p in global_horiz)
+                else "shelves and floor" if any(p.id.startswith("floor_") for p in global_horiz)
+                else ("shelf" if len(global_horiz) == 1 else "shelves")
+            )
+            diagrams.append(_render_carcass_frame(
+                step_index=k,
+                title=f"{k} · Seat {m_noun} on left side",
+                caption=f"Seat {m_noun} into left side inner face before folding miters.",
+                kind="action",
+                cab_w=cab_w, cab_h=cab_h, cab_d=cab_d,
+                side_t=side_t, bot_t=bot_t, top_t=top_t, back_eng=back_eng,
+                orientation="side_down",
+                ghost_panels=[side_L],
+                active_specs=active_specs,
+                guides=guides,
+                arrows=arrows,
+                callout_panels=callouts_m,
+                id_map=id_map,
+            ))
 
         k = _next_idx()
         miter_cap = (
@@ -1804,6 +1881,7 @@ def build_carcass_step_diagrams(
             cab_w=cab_w, cab_h=cab_h, cab_d=cab_d,
             side_t=side_t, bot_t=bot_t, top_t=top_t,
             by_id=by_id, id_map=id_map,
+            inner_panels=miter_inner,
         ))
         if not dado_captive:
             _add_rear_back_steps(all_no_back, from_orientation="upright")
@@ -1966,11 +2044,18 @@ def build_carcass_step_diagrams(
             callouts.append((global_horiz[0], (0.0, 0.0, lift_z), ""))
         else:
             mid_sh = global_horiz[len(global_horiz) // 2]
-            lbl = f"Shelves (x{len(global_horiz)})"
+            if all(p.id.startswith("floor_") for p in global_horiz):
+                lbl = f"Floors (x{len(global_horiz)})"
+            elif any(p.id.startswith("floor_") for p in global_horiz):
+                lbl = f"Horizontals (x{len(global_horiz)})"
+            else:
+                lbl = f"Shelves (x{len(global_horiz)})"
             callouts.append((mid_sh, (0.0, 0.0, lift_z), lbl))
 
-        sh_noun = "floor" if all(p.id.startswith("floor_") for p in global_horiz) else (
-            "shelf" if len(global_horiz) == 1 else "shelves"
+        sh_noun = (
+            "floor" if all(p.id.startswith("floor_") for p in global_horiz)
+            else "shelves and floor" if any(p.id.startswith("floor_") for p in global_horiz)
+            else ("shelf" if len(global_horiz) == 1 else "shelves")
         )
         diagrams.append(_render_carcass_frame(
             step_index=k,
@@ -2056,12 +2141,6 @@ def build_carcass_step_diagrams(
     if between_div_horiz:
         # Topology 4 (and combined): join between-divider shelf between its
         # bounding dividers FIRST (horizontal separation), lifted above bottom!
-        sub_div_ids: set[str] = set()
-        for h in between_div_horiz:
-            lw, rw = walls_of[h.id]
-            sub_div_ids.add(lw)
-            sub_div_ids.add(rw)
-
         # Spread bounding dividers slightly outward in X to show horizontal shelf join
         sub_dx = max(cab_w * 0.06, 48.0)
         div_offsets: dict[str, Vec3] = {}
@@ -2393,8 +2472,9 @@ def build_drawer_box_diagram(
 
     # Order-invariant aggregation across all boxes in the batch
     laps_votes = {bool(getattr(b, "laps_front", False)) for b in boxes}
+    mixed_laps = len(laps_votes) > 1
     # If all agree, use it; if mixed, prefer front-lapping if majority else False
-    if len(laps_votes) == 1:
+    if not mixed_laps:
         laps_front = next(iter(laps_votes))
     else:
         laps_front = sum(1 for b in boxes if getattr(b, "laps_front", False)) >= len(boxes) / 2.0
@@ -2405,12 +2485,31 @@ def build_drawer_box_diagram(
     bottom_ts = sorted({round(float(getattr(b, "bottom_thickness", 6.0)), 1) for b in boxes})
     dado_depths = sorted({round(float(getattr(b, "dado_depth", 6.0)), 1) for b in boxes})
     dado_insets = sorted({round(float(getattr(b, "dado_inset", 13.0)), 1) for b in boxes})
-    lips = sorted({round(float(getattr(b, "lip", 6.0)), 1) for b in boxes if getattr(b, "lip", 0.0)})
-    engs = sorted({round(float(getattr(b, "engagement", 6.0)), 1) for b in boxes if getattr(b, "engagement", 0.0)})
+    lips = sorted({
+        round(float(getattr(b, "lip", 0.0)), 1)
+        for b in boxes
+        if getattr(b, "laps_front", False) and getattr(b, "lip", 0.0)
+    })
+    engs = sorted({
+        round(float(getattr(b, "engagement", 0.0)), 1)
+        for b in boxes
+        if not getattr(b, "laps_front", False) and getattr(b, "engagement", 0.0)
+    })
+
+    def _mach_sort_key(m) -> tuple:
+        return (
+            round(float(getattr(m, "notch_min_width_mm", 0.0)), 2),
+            round(float(getattr(m, "notch_height_mm", 0.0)), 2),
+            round(float(getattr(m, "hook_bore_diameter_mm", 0.0)), 2),
+            round(float(getattr(m, "hook_bore_depth_mm", 0.0)), 2),
+            str(getattr(m, "template_part", "") or ""),
+        )
 
     mach_boxes = [b for b in boxes if getattr(b, "back_machining", None) is not None]
     has_inset = bool(mach_boxes)
-    mach = mach_boxes[0].back_machining if has_inset else None
+    sorted_machs = sorted((b.back_machining for b in mach_boxes), key=_mach_sort_key)
+    distinct_machs = {_mach_sort_key(m) for m in sorted_machs}
+    mach = sorted_machs[0] if sorted_machs else None
 
     canvas_w = _DRAWER_INSET_W if has_inset else _DRAWER_W
     canvas_h = _DRAWER_H
@@ -2538,11 +2637,15 @@ def build_drawer_box_diagram(
                                color=_ARROW_COLOR, stroke_width=1.7, head_size=5.8))
 
     # Footer annotations directly on the diagram (groove + corner wrap + mixed thickness)
-    if laps_front:
-        lip_txt = f" ({_fmt_mm(lips[0])} mm lip)" if lips else ""
+    if mixed_laps:
+        corner_note = f"MIXED corner lap ({joinery_name}) - check box table"
+    elif laps_front:
+        lip_str = "/".join(_fmt_mm(v) for v in lips)
+        lip_txt = f" ({lip_str} mm lip)" if lips else ""
         corner_note = f"Corners: {joinery_name} - front/back wrap sides{lip_txt}"
     else:
-        eng_txt = f" ({_fmt_mm(engs[0])} mm seat)" if engs else ""
+        eng_str = "/".join(_fmt_mm(v) for v in engs)
+        eng_txt = f" ({eng_str} mm seat)" if engs else ""
         corner_note = f"Corners: {joinery_name} - sides full depth{eng_txt}"
 
     gd = _fmt_mm(dado_depths[0]) if len(dado_depths) == 1 else f"{_fmt_mm(dado_depths[0])}-{_fmt_mm(dado_depths[-1])}"
@@ -2581,7 +2684,12 @@ def build_drawer_box_diagram(
             fill="#f8fafc", stroke="#334155", stroke_width=1.0, rx=3.0,
         ))
         n_m = len(mach_boxes)
-        hdr = "Rear back (Blum)" if n_m == len(boxes) else f"Rear back ({n_m}/{len(boxes)})"
+        if len(distinct_machs) > 1:
+            hdr = f"Rear back ({n_m}/{len(boxes)}, mixed)"
+        elif n_m == len(boxes):
+            hdr = "Rear back (Blum)"
+        else:
+            hdr = f"Rear back ({n_m}/{len(boxes)})"
         prims.append(TextPrim(
             x=ix + iw * 0.5, y=iy + 13.0, text=hdr,
             font_size=9.5, color="#1f2933", anchor="middle", bold=True,
@@ -2757,26 +2865,32 @@ def _add_double_arrow_dim(
     prims.append(PolyPrim(points=h2, fill=color, stroke="none", stroke_width=0.0))
 
 
-def _short_mortise_row_tag(label: str) -> str:
-    """Compact bench tag for a mortise row label (zero clutter)."""
+def _short_mortise_row_tag(label: str, *, include_side_only: bool = True) -> str:
+    """Compact bench tag for a mortise row label (preserves [L ONLY] / [R ONLY])."""
     low = label.lower().strip()
     if not low:
         return ""
+    suffix = ""
+    if include_side_only:
+        if "left side only" in low:
+            suffix = " [L ONLY]"
+        elif "right side only" in low:
+            suffix = " [R ONLY]"
     if "divider" in low:
         parts = low.split()
         for idx, tok in enumerate(parts):
             if tok == "divider" and idx + 1 < len(parts):
                 num = parts[idx + 1].strip("(),")
                 if num.isdigit():
-                    return f"Div {num}"
-        return "Divider"
+                    return f"Div {num}{suffix}"
+        return f"Divider{suffix}"
     if "door floor" in low:
         if "col " in low:
             idx = low.find("col ")
             rest = low[idx + 4:].split()
             if rest and rest[0].isdigit():
-                return f"Col {rest[0]} Floor"
-        return "Door Floor"
+                return f"Col {rest[0]} Floor{suffix}"
+        return f"Door Floor{suffix}"
     if "shelf" in low:
         col_tag = ""
         if "col " in low:
@@ -2791,13 +2905,13 @@ def _short_mortise_row_tag(label: str) -> str:
                 cand = parts[idx + 1].strip("(),")
                 if cand.isdigit():
                     sh_num = f" {cand}"
-        return f"{col_tag}Shelf{sh_num}".strip()
+        return f"{col_tag}Shelf{sh_num}".strip() + suffix
     if low.startswith("bottom"):
-        return "Bottom"
+        return f"Bottom{suffix}"
     if low.startswith("top"):
-        return "Top"
+        return f"Top{suffix}"
     clean = label.split("(")[0].strip()
-    return clean[:16]
+    return clean[:16] + suffix
 
 
 def _draw_ply_end_grain(
@@ -3175,16 +3289,26 @@ def build_face_mortise_card(
     stock_thickness: float = 18.0,
     mirror_pair: bool = False,
     bench_face_label: str = "",
+    side_hand: str = "",
+    only_face_side: str = "",
+    back_capture_stop_margin: float = 0.0,
 ) -> StepDiagram:
     """Build a TRUE-PROPORTION 3D isometric workbench Face-Mortise Action Card.
 
     Uses a single uniform orthographic scale across X, Y, and Z (never squishing
     X vs Y independently). Renders the panel lying flat machined-face UP with
     visible plywood thickness, bold FRONT datum band, rear rabbet/dado cutaway
-    if present, 3D grey clamped battens on the exact ``batten_side``, red
-    downward face-plunge arrows, staggered non-overlapping tape-measure
-    dimension tiers, and unmistakably handed orientation for opposing divider
-    faces (``RIGHT FACE UP`` vs ``FLIP: LEFT FACE UP``).
+    if present, 3D grey clamped battens on the exact bench side, red downward
+    face-plunge arrows, staggered non-overlapping tape-measure dimension tiers,
+    and physically exact handed orientation:
+
+    - ``top`` (UNDERSIDE UP, FRONT toward viewer): ``flip_x=True`` (cabinet-LEFT
+      ``0`` on bench-RIGHT).
+    - ``side`` with ``side_hand="right"`` (INNER UP): ``flip_x=False`` (BOTTOM
+      ``0`` on bench-LEFT); ``side_hand="left"``: ``flip_x=True`` (BOTTOM ``0``
+      on bench-RIGHT).
+    - ``column_divider`` with ``only_face_side="left face"``: ``flip_x=False``;
+      ``"right face"``: ``flip_x=True``.
     """
     panel_name = str(getattr(pm, "panel", "panel"))
     part_id = str(getattr(pm, "part_id", "") or "")
@@ -3196,7 +3320,28 @@ def build_face_mortise_card(
     back_capture_tag = str(getattr(pm, "back_capture_tag", "") or "")
     t_mm = float(getattr(pm, "stock_thickness", 0.0) or stock_thickness or 18.0)
 
+    side_hand_norm = str(side_hand or "").strip().lower()
+    if side_hand_norm not in ("left", "right"):
+        side_hand_norm = ""
+    only_face_norm = str(only_face_side or "").strip().lower()
+
     face_rows = [r for r in rows if getattr(r, "kind", "") == "face"]
+    if canonical == "side" and side_hand_norm == "right":
+        face_rows = [
+            r for r in face_rows
+            if "left side only" not in str(getattr(r, "label", "")).lower()
+        ]
+    elif canonical == "side" and side_hand_norm == "left":
+        face_rows = [
+            r for r in face_rows
+            if "right side only" not in str(getattr(r, "label", "")).lower()
+        ]
+    if only_face_norm:
+        face_rows = [
+            r for r in face_rows
+            if str(getattr(r, "face_side", "") or "").strip().lower() == only_face_norm
+        ]
+
     end_rows = [r for r in rows if getattr(r, "kind", "") in ("edge", "miter")]
     mid_rows = [
         r for r in face_rows
@@ -3208,6 +3353,17 @@ def build_face_mortise_card(
         if getattr(r, "batten_side", "") == "end"
     ]
 
+    def _end_row_spacer_mm(r) -> float:
+        rb = getattr(r, "batten_offset", None)
+        if rb is None:
+            return 0.0
+        rl = getattr(r, "layout_line", None)
+        ll_v = float(rl) if rl is not None else 0.0
+        diff = abs(float(rb) - ll_v)
+        return diff if diff > 0.05 else 0.0
+
+    has_thin_end_spacer = any(_end_row_spacer_mm(r) > 0.05 for r in end_flush_rows)
+
     # Map panel dimensions to workbench slab: X = left->right (length/height), Y = front->back (depth)
     is_vertical_panel = front_edge == "left"
     if is_vertical_panel:
@@ -3217,10 +3373,13 @@ def build_face_mortise_card(
         L = max(draw_w, 60.0)   # length along X
         D = max(draw_h, 60.0)   # depth along Y (0 = FRONT, D = BACK)
 
-    # Handed bench orientation for vertical dividers:
-    # Right-handed rigid rotation keeping FRONT facing viewer (y=0):
-    # - LEFT FACE UP  -> BOTTOM (0) on LEFT (x=0), TOP on RIGHT (x=L)
-    # - RIGHT FACE UP -> BOTTOM (0) on RIGHT (x=L), TOP on LEFT (x=0)
+    # Right-handed rigid-body bench orientation keeping FRONT facing viewer (y=0):
+    # - bottom (TOP FACE UP)               -> flip_x=False (CABINET LEFT 0 on bench-LEFT)
+    # - top    (UNDERSIDE UP, 180° around Y)-> flip_x=True  (CABINET LEFT 0 on bench-RIGHT)
+    # - side   (right, INNER UP)           -> flip_x=False (BOTTOM 0 on bench-LEFT)
+    # - side   (left,  INNER UP)           -> flip_x=True  (BOTTOM 0 on bench-RIGHT)
+    # - column_divider (LEFT FACE UP)      -> flip_x=False (BOTTOM 0 on bench-LEFT)
+    # - column_divider (RIGHT FACE UP)     -> flip_x=True  (BOTTOM 0 on bench-RIGHT)
     face_sides = {
         str(getattr(r, "face_side", "") or "").lower().strip()
         for r in face_rows
@@ -3229,8 +3388,21 @@ def build_face_mortise_card(
     has_opposite_face_rows = False
     primary_face_side = ""
 
-    if is_vertical_panel and canonical == "column_divider":
-        if face_sides == {"right face"}:
+    if not is_vertical_panel and canonical == "top" and paired_panel is None:
+        flip_x = True
+    elif is_vertical_panel and canonical == "side":
+        if side_hand_norm == "left":
+            flip_x = True
+        elif side_hand_norm == "right":
+            flip_x = False
+    elif is_vertical_panel and canonical == "column_divider":
+        if only_face_norm == "right face":
+            flip_x = True
+            primary_face_side = "right face"
+        elif only_face_norm == "left face":
+            flip_x = False
+            primary_face_side = "left face"
+        elif face_sides == {"right face"}:
             flip_x = True
             primary_face_side = "right face"
         elif face_sides == {"left face"}:
@@ -3244,6 +3416,12 @@ def build_face_mortise_card(
     def _coord_to_x(v: float) -> float:
         return (L - v) if flip_x else v
 
+    def _is_opp_row(r) -> bool:
+        if not (has_opposite_face_rows and primary_face_side):
+            return False
+        r_fs = str(getattr(r, "face_side", "") or "").lower().strip()
+        return bool(r_fs and r_fs != primary_face_side)
+
     datum_x = L if flip_x else 0.0
 
     # Gently emphasize thickness ONLY so the slab reads unmistakably as 3D plywood
@@ -3253,21 +3431,36 @@ def build_face_mortise_card(
     batten_h = max(18.0, min(28.0, t_vis * 0.92))
     arrow_h = max(36.0, min(64.0, max(L, D) * 0.070))
 
-    # Calibrate logical canvas width to PDF print target so font scaling stays ~1:1 (zero clamping bloat!)
-    wide_card = (
-        paired_panel is not None
-        or (L / D) >= 1.55
-        or len(mid_rows) >= 2
-    )
-    canvas_w = 500.0 if wide_card else 276.0
-
-    cam = _OrthoCamera(azimuth_deg=20.0, elevation_deg=34.0)
-
     mid_sorted = sorted(
         mid_rows,
         key=lambda r: float(getattr(r, "batten_offset", getattr(r, "offset", 0.0))),
     )
-    n_tiers = len(mid_sorted)
+    dim_rows = [r for r in mid_sorted if not _is_opp_row(r)]
+    opp_mid_rows = [r for r in mid_sorted if _is_opp_row(r)]
+    n_tiers = len(dim_rows)
+
+    has_side_only_tags = (
+        canonical == "side"
+        and not side_hand_norm
+        and any(
+            "left side only" in str(getattr(r, "label", "")).lower()
+            or "right side only" in str(getattr(r, "label", "")).lower()
+            for r in mid_rows
+        )
+    )
+
+    # Calibrate logical canvas width to PDF print target so font scaling stays ~1:1 (zero clamping bloat!)
+    wide_card = (
+        paired_panel is not None
+        or (L / D) >= 1.55
+        or len(dim_rows) >= 2
+        or has_thin_end_spacer
+        or has_opposite_face_rows
+        or has_side_only_tags
+    )
+    canvas_w = 500.0 if wide_card else 276.0
+
+    cam = _OrthoCamera(azimuth_deg=20.0, elevation_deg=34.0)
 
     # Frame ONLY the 3D slab + battens + downward plunge arrows; horizontal
     # dimension tiers live in their own clean band strictly BELOW the 3D slab!
@@ -3283,17 +3476,18 @@ def build_face_mortise_card(
     pad_right = 20.0 if wide_card else 14.0
     header_h = 37.0
     footer_h = 24.0
-    pad_top_extra = 20.0                     # clear headroom for end labels & rear batten tags
+    pad_top_extra = 30.0 if (has_opposite_face_rows or has_side_only_tags or has_thin_end_spacer) else 20.0
 
     # Dedicated horizontal dimension band below the lowest front corner of the 3D slab
     tier_step_px = 21.5
+    opp_note_h = 15.0 if opp_mid_rows else 0.0
     if n_tiers == 0:
-        dim_band_h = 24.0
+        dim_band_h = 24.0 + opp_note_h
     elif wide_card:
-        dim_band_h = 16.0 + n_tiers * tier_step_px
+        dim_band_h = 16.0 + n_tiers * tier_step_px + opp_note_h
     else:
         # Compact card: arrow row + centered pill row cleanly beneath arrow (zero stray stubs!)
-        dim_band_h = 14.0 + n_tiers * 28.0 + 6.0
+        dim_band_h = 14.0 + n_tiers * 28.0 + 6.0 + opp_note_h
 
     uv_all = [cam.project(p) for p in fit_pts]
     u_min = min(p[0] for p in uv_all)
@@ -3350,15 +3544,26 @@ def build_face_mortise_card(
         badge_bg, badge_bd, badge_fg = "#eef2ff", "#3730a3", "#312e81"
     else:
         clean_name = panel_name[:1].upper() + panel_name[1:] if panel_name else "Panel"
-        if not wide_card and len(clean_name) > 22:
+        if canonical == "side" and side_hand_norm in ("left", "right"):
+            hand_title = "Left side" if side_hand_norm == "left" else "Right side"
+            if panel_name.lower().startswith("side"):
+                clean_name = hand_title
+            else:
+                clean_name = f"{clean_name} ({hand_title})"
+        elif not wide_card and len(clean_name) > 22:
             clean_name = clean_name.replace(" (make 2, mirror-image)", " (x2, L&R)")
         card_title = f"{clean_name} ({part_id})" if part_id else clean_name
         if mirror_pair:
             card_title += " [MIRROR]"
         dims_str = f"{_fmt_mm(L)} x {_fmt_mm(D)} x {_fmt_mm(t_mm)} mm"
-        sub_txt = f"{bench_face_label} | {dims_str}" if bench_face_label else dims_str
         if is_vertical_panel and canonical == "column_divider":
-            if flip_x:
+            if only_face_norm == "right face":
+                badge_txt = "RIGHT FACE UP"
+                badge_bg, badge_bd, badge_fg = "#fef3c7", "#b45309", "#92400e"
+            elif only_face_norm == "left face":
+                badge_txt = "LEFT FACE UP"
+                badge_bg, badge_bd, badge_fg = "#e0f2fe", "#0369a1", "#075985"
+            elif flip_x:
                 badge_txt = "RIGHT FACE UP"
                 badge_bg, badge_bd, badge_fg = "#fef3c7", "#b45309", "#92400e"
             elif primary_face_side == "left face":
@@ -3367,15 +3572,49 @@ def build_face_mortise_card(
             else:
                 badge_txt = "FACE UP"
                 badge_bg, badge_bd, badge_fg = "#f1f5f9", "#334155", "#1e293b"
+        elif is_vertical_panel and canonical == "side" and side_hand_norm == "left":
+            badge_txt = "LEFT SIDE · INNER UP"
+            badge_bg, badge_bd, badge_fg = "#fef3c7", "#b45309", "#92400e"
+        elif is_vertical_panel and canonical == "side" and side_hand_norm == "right":
+            badge_txt = "RIGHT SIDE · INNER UP"
+            badge_bg, badge_bd, badge_fg = "#e0f2fe", "#0369a1", "#075985"
         elif is_vertical_panel:
             badge_txt = "INNER FACE UP"
             badge_bg, badge_bd, badge_fg = "#f1f5f9", "#334155", "#1e293b"
         elif canonical == "top":
-            badge_txt = "UNDERSIDE UP"
+            badge_txt = "UNDERSIDE UP (FLIPPED)"
             badge_bg, badge_bd, badge_fg = "#eef2ff", "#3730a3", "#312e81"
         else:
             badge_txt = "TOP FACE UP"
             badge_bg, badge_bd, badge_fg = "#f0fdf4", "#15803d", "#166534"
+
+        if not wide_card:
+            # Compact 2-up cards: top-right badge already states the bench orientation;
+            # keep subtitle to dims_str so it never collides with the badge pill.
+            sub_txt = dims_str
+        elif bench_face_label:
+            if bench_face_label.strip().lower() == badge_txt.strip().lower():
+                sub_txt = dims_str
+            else:
+                sub_txt = f"{bench_face_label} | {dims_str}"
+        elif canonical == "top" and flip_x:
+            sub_txt = f"UNDERSIDE UP · Cabinet-LEFT on bench-RIGHT | {dims_str}"
+        elif canonical == "side" and side_hand_norm:
+            hand_sub = "LEFT SIDE · BOTTOM on RIGHT" if side_hand_norm == "left" else "RIGHT SIDE · BOTTOM on LEFT"
+            sub_txt = f"{hand_sub} | {dims_str}"
+        elif canonical == "column_divider" and only_face_norm:
+            sub_txt = f"{only_face_norm.upper()} UP | {dims_str}"
+        else:
+            sub_txt = dims_str
+
+    # Top-right orientation badge pill (generously padded so bold Helvetica never kisses border)
+    bw = max(32.0, len(badge_txt) * 9.0 * 0.62 + 12.0)
+    bh = 15.0
+    bx = canvas_w - 7.0 - bw
+    by = 6.0
+    # Final guard: if subtitle would still reach under the badge pill, fall back to dims only
+    if paired_panel is None and (9.0 + len(sub_txt) * 4.9 > bx - 6.0):
+        sub_txt = f"{_fmt_mm(L)} x {_fmt_mm(D)} x {_fmt_mm(t_mm)} mm"
 
     prims.append(TextPrim(
         x=9.0, y=14.0, text=card_title,
@@ -3385,11 +3624,6 @@ def build_face_mortise_card(
         x=9.0, y=26.8, text=sub_txt,
         font_size=9.0, color="#475569", anchor="start", bold=False,
     ))
-    # Top-right orientation badge pill (generously padded so bold Helvetica never kisses border)
-    bw = max(32.0, len(badge_txt) * 9.0 * 0.62 + 12.0)
-    bh = 15.0
-    bx = canvas_w - 7.0 - bw
-    by = 6.0
     prims.append(RectPrim(
         bx, by, bw, bh,
         fill=badge_bg, stroke=badge_bd, stroke_width=1.0, rx=3.5,
@@ -3432,20 +3666,27 @@ def build_face_mortise_card(
         gy0 = max(D * 0.5, D - setback_vis - groove_vis)
         gy1 = D - setback_vis
         rabbet_gy0 = gy0
+        gx0 = 0.0
+        gx1 = L
+        if canonical == "side" and back_capture_stop_margin > 0.0:
+            stop_inset = min(float(back_capture_stop_margin), L * 0.25)
+            gx0 = stop_inset
+            gx1 = L - stop_inset
         g_poly = (
-            to_canvas((0.0, gy0, t_vis)),
-            to_canvas((L, gy0, t_vis)),
-            to_canvas((L, gy1, t_vis)),
-            to_canvas((0.0, gy1, t_vis)),
+            to_canvas((gx0, gy0, t_vis)),
+            to_canvas((gx1, gy0, t_vis)),
+            to_canvas((gx1, gy1, t_vis)),
+            to_canvas((gx0, gy1, t_vis)),
         )
         prims.append(PolyPrim(
             points=g_poly, fill="#dfd2b5", stroke="#7c6340", stroke_width=1.0,
         ))
-        n_hatch = max(6, min(18, int(L / 72.0)))
+        span_g = max(gx1 - gx0, 1.0)
+        n_hatch = max(6, min(18, int(span_g / 72.0)))
         for k in range(1, n_hatch):
-            hx = L * k / n_hatch
+            hx = gx0 + span_g * k / n_hatch
             hp0 = to_canvas((hx, gy0, t_vis))
-            hp1 = to_canvas((min(L, hx + groove_vis * 0.85), gy1, t_vis))
+            hp1 = to_canvas((min(gx1, hx + groove_vis * 0.85), gy1, t_vis))
             prims.append(LinePrim(hp0[0], hp0[1], hp1[0], hp1[1], stroke="#9a7d52", stroke_width=0.6))
 
     # ── 4. Pass 1 End-Grain / Miter Markers on visible -X end ─────────────
@@ -3471,18 +3712,19 @@ def build_face_mortise_card(
                 stroke=end_col, stroke_width=1.25,
             ))
 
-    # ── 5. End-Flush Face Rows (side panel bottom & top, NO imaginary batten) ─
-    left_flush_mm: Optional[float] = None
-    right_flush_mm: Optional[float] = None
+    # ── 5. End-Flush Face Rows (side panel bottom & top; thin-stock spacer aware) ─
+    left_end_info: Optional[tuple[float, float]] = None   # (slot_mm, spacer_mm)
+    right_end_info: Optional[tuple[float, float]] = None
     for r in end_flush_rows:
         r_off = float(getattr(r, "offset", 10.0))
+        r_sp = _end_row_spacer_mm(r)
         r_pos = tuple(float(p) for p in (getattr(r, "positions", ()) or ()))
         near_zero = r_off < L * 0.5
         x_slot = _coord_to_x(r_off)
         if x_slot < L * 0.5:
-            left_flush_mm = r_off
+            left_end_info = (r_off, r_sp)
         else:
-            right_flush_mm = r_off
+            right_end_info = (r_off, r_sp)
         x_f0 = _coord_to_x(0.0) if near_zero else _coord_to_x(L - t_mm)
         x_f1 = _coord_to_x(t_mm) if near_zero else _coord_to_x(L)
         fx0, fx1 = min(x_f0, x_f1), max(x_f0, x_f1)
@@ -3532,65 +3774,182 @@ def build_face_mortise_card(
     if is_vertical_panel:
         zero_lbl = "BOTTOM (0)"
         far_lbl = "TOP END"
+    elif canonical == "top" and flip_x:
+        zero_lbl = "CABINET LEFT (0)"
+        far_lbl = "CABINET RIGHT"
     else:
         zero_lbl = "LEFT END (0)"
         far_lbl = "RIGHT END"
 
     left_end_lbl = far_lbl if flip_x else zero_lbl
     right_end_lbl = zero_lbl if flip_x else far_lbl
-    if left_flush_mm is not None:
-        if not wide_card and any(
-            _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))) < L * 0.55
-            for r in mid_sorted
-        ):
-            left_end_lbl = f"BTM (0) · {_fmt_mm(left_flush_mm)}" if is_vertical_panel and not flip_x else f"0 · {_fmt_mm(left_flush_mm)}"
+
+    has_near_left_batten = any(
+        _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))) < L * 0.55
+        for r in dim_rows
+    )
+    has_near_right_batten = any(
+        _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))) > L * 0.45
+        for r in dim_rows
+    )
+
+    if left_end_info is not None:
+        l_off, l_sp = left_end_info
+        if l_sp > 0.05:
+            left_end_lbl = f"{left_end_lbl} · spacer {_fmt_mm(l_sp)} mm PAST end · slot {_fmt_mm(l_off)}"
+        elif not wide_card and has_near_left_batten:
+            left_end_lbl = (
+                f"BTM (0) · {_fmt_mm(l_off)}"
+                if (is_vertical_panel and not flip_x)
+                else f"TOP · {_fmt_mm(l_off)}" if is_vertical_panel
+                else f"0 · {_fmt_mm(l_off)}"
+            )
         else:
-            left_end_lbl = f"{left_end_lbl} · flush {_fmt_mm(left_flush_mm)}"
-    if right_flush_mm is not None:
-        right_end_lbl = f"{right_end_lbl} · flush {_fmt_mm(right_flush_mm)}"
+            left_end_lbl = f"{left_end_lbl} · flush {_fmt_mm(l_off)}"
+
+    if right_end_info is not None:
+        r_off, r_sp = right_end_info
+        if r_sp > 0.05:
+            right_end_lbl = f"{right_end_lbl} · spacer {_fmt_mm(r_sp)} mm PAST end · slot {_fmt_mm(r_off)}"
+        elif not wide_card and has_near_right_batten:
+            right_end_lbl = (
+                f"BTM (0) · {_fmt_mm(r_off)}"
+                if (is_vertical_panel and flip_x)
+                else f"TOP · {_fmt_mm(r_off)}" if is_vertical_panel
+                else f"{right_end_lbl} · {_fmt_mm(r_off)}"
+            )
+        else:
+            right_end_lbl = f"{right_end_lbl} · flush {_fmt_mm(r_off)}"
 
     p_end_l = to_canvas((0.0, D, t_vis))
     p_end_r = to_canvas((L, D, t_vis))
     # Clear headroom cleanly above the rear-left and rear-right wood corners.
-    # When a mid-panel batten sits in the left half AND left_end_lbl is wide (e.g. "BOTTOM (0) · flush 10"),
-    # shift the label cleanly into the open upper-left margin so it never touches Shelf 1's tag/batten!
-    has_near_left_batten = any(
-        _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))) < L * 0.55
-        for r in mid_sorted
+    end_l_x = (
+        10.0 if (left_end_info is not None and (has_near_left_batten or left_end_info[1] > 0.05))
+        else max(8.0, p_end_l[0] - 4.0)
     )
-    end_l_x = 10.0 if (has_near_left_batten and left_flush_mm is not None) else max(8.0, p_end_l[0] - 4.0)
-    end_l_y = max(header_h + 11.0, p_end_l[1] - (13.0 if left_flush_mm is None else 18.0))
-    end_r_x = min(canvas_w - 8.0, p_end_r[0] + 4.0)
-    end_r_y = max(header_h + 11.0, p_end_r[1] - (13.0 if right_flush_mm is None else 18.0))
+    end_l_y = p_end_l[1] - (13.0 if left_end_info is None else 18.0)
+    # Because the rear wood edge rises up-and-right in isometric view, ensure the
+    # right end of left_end_lbl clears the sloping rear edge cleanly.
+    if p_end_r[0] > p_end_l[0] + 1.0:
+        lbl_r_x = end_l_x + len(left_end_lbl) * 5.2
+        t_edge = max(0.0, min(1.0, (lbl_r_x - p_end_l[0]) / (p_end_r[0] - p_end_l[0])))
+        edge_y_at_lbl_r = p_end_l[1] + t_edge * (p_end_r[1] - p_end_l[1])
+        end_l_y = min(end_l_y, edge_y_at_lbl_r - 7.5)
+    end_l_y = max(header_h + 11.0, end_l_y)
+
+    end_r_x = (
+        canvas_w - 10.0 if (right_end_info is not None and (has_near_right_batten or right_end_info[1] > 0.05))
+        else min(canvas_w - 8.0, p_end_r[0] + 4.0)
+    )
+    end_r_y = max(header_h + 11.0, p_end_r[1] - (13.0 if right_end_info is None else 18.0))
+
+    # Prevent horizontal collision between wide left & right end labels (e.g. dual thin-stock spacers)
+    end_l_box = (end_l_x - 2.0, end_l_y - 10.0, end_l_x + len(left_end_lbl) * 5.5 + 4.0, end_l_y + 3.0)
+    end_r_box = (end_r_x - len(right_end_lbl) * 5.5 - 4.0, end_r_y - 10.0, end_r_x + 2.0, end_r_y + 3.0)
+    if _rects_overlap(end_l_box, end_r_box, pad=4.0):
+        end_r_y = max(header_h + 11.0, end_l_y - 11.5)
+        if abs(end_r_y - end_l_y) < 10.0:
+            end_l_y = end_r_y + 11.5
+        end_l_box = (end_l_x - 2.0, end_l_y - 10.0, end_l_x + len(left_end_lbl) * 5.5 + 4.0, end_l_y + 3.0)
+        end_r_box = (end_r_x - len(right_end_lbl) * 5.5 - 4.0, end_r_y - 10.0, end_r_x + 2.0, end_r_y + 3.0)
+
     prims.append(TextPrim(
         x=end_l_x, y=end_l_y,
         text=left_end_lbl,
         font_size=9.0,
-        color=_FACE_MORTISE_COLOR if (not flip_x or left_flush_mm is not None) else "#475569",
-        anchor="start", bold=(not flip_x or left_flush_mm is not None),
+        color=_FACE_MORTISE_COLOR if (not flip_x or left_end_info is not None) else "#475569",
+        anchor="start", bold=(not flip_x or left_end_info is not None),
     ))
     prims.append(TextPrim(
         x=end_r_x, y=end_r_y,
         text=right_end_lbl,
         font_size=9.0,
-        color=_FACE_MORTISE_COLOR if (flip_x or right_flush_mm is not None) else "#475569",
-        anchor="end", bold=(flip_x or right_flush_mm is not None),
+        color=_FACE_MORTISE_COLOR if (flip_x or right_end_info is not None) else "#475569",
+        anchor="end", bold=(flip_x or right_end_info is not None),
     ))
 
-    # Track placed top/rear label boxes so BACK: rabbet/dado NEVER collides with them
-    rear_label_boxes: list[tuple[float, float, float, float]] = [
-        (end_l_x - 2.0, end_l_y - 10.0, end_l_x + len(left_end_lbl) * 5.6 + 4.0, end_l_y + 3.0),
-        (end_r_x - len(right_end_lbl) * 5.6 - 4.0, end_r_y - 10.0, end_r_x + 2.0, end_r_y + 3.0),
-    ]
-    batten_screen_boxes: list[tuple[float, float, float, float]] = []
+    # Track placed top/rear label boxes so row tags & BACK: rabbet/dado NEVER collide
+    rear_label_boxes: list[tuple[float, float, float, float]] = [end_l_box, end_r_box]
+
+    def _leader_hits_boxes(p1: Pt2, p2: Pt2, boxes: Sequence[tuple[float, float, float, float]]) -> bool:
+        for k in range(1, 7):
+            t = k / 7.0
+            px = p1[0] + (p2[0] - p1[0]) * t
+            py = p1[1] + (p2[1] - p1[1]) * t
+            for b in boxes:
+                if b[0] - 1.5 <= px <= b[2] + 1.5 and b[1] - 1.5 <= py <= b[3] + 1.5:
+                    return True
+        return False
+
+    def _place_rear_tag(
+        anchor_x: float,
+        anchor_y: float,
+        text: str,
+        font_size: float,
+        leader_target: Optional[Pt2] = None,
+    ) -> tuple[float, float, bool]:
+        tw = len(text) * font_size * 0.58 + 6.0
+        min_x = 8.0 + tw * 0.5
+        max_x = max(min_x, canvas_w - 8.0 - tw * 0.5)
+        base_x = min(max(anchor_x, min_x), max_x)
+        base_y = max(header_h + 10.5, anchor_y)
+        tgt = leader_target if leader_target is not None else (anchor_x, anchor_y)
+        # Try clean upward & horizontal nudges, rejecting any placement whose leader line
+        # cuts across an existing label box (e.g. Div 1 leader crossing CABINET LEFT (0)).
+        offsets = [
+            (0.0, 0.0),
+            (0.0, -14.5),
+            (-24.0, 0.0),
+            (24.0, 0.0),
+            (-24.0, -14.5),
+            (24.0, -14.5),
+            (0.0, -29.0),
+            (-44.0, 0.0),
+            (44.0, 0.0),
+            (-44.0, -14.5),
+            (44.0, -14.5),
+            (-24.0, -29.0),
+            (24.0, -29.0),
+            (0.0, -43.5),
+            (-68.0, -14.5),
+            (68.0, -14.5),
+            (0.0, 14.5),
+            (-28.0, 14.5),
+            (28.0, 14.5),
+        ]
+        # Pass 1: zero box overlap AND leader line clear of all existing label boxes
+        for pass_check_leader in (True, False):
+            for idx_o, (dx, dy) in enumerate(offsets):
+                cx = min(max(base_x + dx, min_x), max_x)
+                cy = base_y + dy
+                if cy < header_h + 10.0:
+                    continue
+                box = (cx - tw * 0.5, cy - 9.5, cx + tw * 0.5, cy + 2.5)
+                if any(_rects_overlap(box, rb, pad=2.0) for rb in rear_label_boxes):
+                    continue
+                moved = idx_o > 0 and math.hypot(cx - anchor_x, cy - anchor_y) > 10.0
+                if pass_check_leader and moved and _leader_hits_boxes((cx, cy + 2.0), tgt, rear_label_boxes):
+                    continue
+                rear_label_boxes.append(box)
+                return cx, cy, moved
+        box = (base_x - tw * 0.5, base_y - 9.5, base_x + tw * 0.5, base_y + 2.5)
+        rear_label_boxes.append(box)
+        return base_x, base_y, False
 
     # ── 7. Mid-Panel Face Rows (3D Clamped Batten + Footprint + Downward Arrows) ─
     mid_draw_order = sorted(
         mid_sorted,
-        key=lambda r: _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))),
+        key=lambda r: (
+            _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))),
+            1 if _is_opp_row(r) else 0,
+        ),
         reverse=True,
     )
     batten_overhang = max(12.0, D * 0.032)
+    include_side_only_tag = not bool(side_hand_norm)
+    pending_opp_tags: list[tuple[float, float, float, float, str]] = []
+    batten_rear_boxes: list[tuple[float, float, float, float]] = []
 
     for r in mid_draw_order:
         r_off = float(getattr(r, "offset", 0.0))
@@ -3598,7 +3957,7 @@ def build_face_mortise_card(
         r_bat = float(getattr(r, "batten_offset", r_ll))
         r_pos = tuple(float(p) for p in (getattr(r, "positions", ()) or ()))
         r_fside = str(getattr(r, "face_side", "") or "").lower().strip()
-        is_opp_face = has_opposite_face_rows and primary_face_side and (r_fside != primary_face_side)
+        is_opp_face = _is_opp_row(r)
 
         x_ll = _coord_to_x(r_ll)
         x_bat = _coord_to_x(r_bat)
@@ -3669,13 +4028,31 @@ def build_face_mortise_card(
             # Exact painter order: view_dir.x < 0 -> smaller X is closer to viewer
             if x_dir_slot > 0:
                 _draw_row_ovals()
-                b_prims, b_sbox = _project_solid_to_prims(bat_solid, cam, to_canvas)
+                b_prims, _ = _project_solid_to_prims(bat_solid, cam, to_canvas)
                 prims.extend(b_prims)
             else:
-                b_prims, b_sbox = _project_solid_to_prims(bat_solid, cam, to_canvas)
+                b_prims, _ = _project_solid_to_prims(bat_solid, cam, to_canvas)
                 prims.extend(b_prims)
                 _draw_row_ovals()
-            batten_screen_boxes.append(b_sbox)
+
+            # Track tight piecewise screen boxes along the full slanted 3D batten so
+            # BACK: rabbet/dado avoids the grey batten accurately without blocking open wood bays.
+            n_slices = 5
+            y_lo_b = -batten_overhang
+            y_hi_b = D + batten_overhang
+            for s_idx in range(n_slices):
+                sy0 = y_lo_b + (y_hi_b - y_lo_b) * (s_idx / n_slices)
+                sy1 = y_lo_b + (y_hi_b - y_lo_b) * ((s_idx + 1) / n_slices)
+                br_pts = [
+                    to_canvas((px, py, pz))
+                    for px in (bx0, bx1)
+                    for py in (sy0, sy1)
+                    for pz in (t_vis, t_vis + batten_h)
+                ]
+                batten_rear_boxes.append((
+                    min(p[0] for p in br_pts), min(p[1] for p in br_pts),
+                    max(p[0] for p in br_pts), max(p[1] for p in br_pts),
+                ))
 
             # Crisp red downward plunge arrows above the face slots
             rear_arrow_top_y = canvas_h
@@ -3688,31 +4065,45 @@ def build_face_mortise_card(
                     color=_FACE_MORTISE_COLOR, stroke_width=1.5, head_size=4.6,
                 ))
 
-            # Clean row tag positioned cleanly ABOVE the rear overhang & rear arrow tip
-            tag = _short_mortise_row_tag(str(getattr(r, "label", "")))
+            # Clean row tag positioned cleanly ABOVE the rear overhang & rear arrow tip (collision-free!)
+            tag = _short_mortise_row_tag(
+                str(getattr(r, "label", "")),
+                include_side_only=include_side_only_tag,
+            )
             if tag:
                 tag_pt = to_canvas((0.5 * (bx0 + bx1), D + batten_overhang + 4.0, t_vis + batten_h))
-                tag_x = min(max(tag_pt[0], 34.0), canvas_w - 34.0)
-                tag_y = min(tag_pt[1] - 5.0, rear_arrow_top_y - 5.0)
-                tag_y = max(header_h + 11.0, tag_y)
+                pref_y = min(tag_pt[1] - 5.0, rear_arrow_top_y - 5.0)
+                tag_x, tag_y, moved = _place_rear_tag(tag_pt[0], pref_y, tag, 9.1, leader_target=tag_pt)
+                if moved:
+                    prims.append(LinePrim(
+                        tag_x, tag_y + 2.0, tag_pt[0], tag_pt[1],
+                        stroke="#64748b", stroke_width=0.65,
+                    ))
                 prims.append(TextPrim(
                     x=tag_x, y=tag_y, text=tag,
                     font_size=9.1, color="#1e293b", anchor="middle", bold=True,
                 ))
-                tw = len(tag) * 5.6 + 6.0
-                rear_label_boxes.append((tag_x - tw * 0.5, tag_y - 10.0, tag_x + tw * 0.5, tag_y + 3.0))
         else:
-            tag = _short_mortise_row_tag(str(getattr(r, "label", "")))
-            tag_pt = to_canvas((x_ll, D + 10.0, t_vis + 8.0))
-            tag_x = min(max(tag_pt[0], 42.0), canvas_w - 42.0)
-            tag_y = max(header_h + 11.0, tag_pt[1] - 4.0)
+            tag = _short_mortise_row_tag(
+                str(getattr(r, "label", "")),
+                include_side_only=include_side_only_tag,
+            )
+            tag_pt = to_canvas((x_ll, D + batten_overhang + 4.0, t_vis + batten_h))
+            line_end = to_canvas((x_ll, D, t_vis))
             opp_txt = f"{tag} (FLIP: {r_fside})"
-            prims.append(TextPrim(
-                x=tag_x, y=tag_y, text=opp_txt,
-                font_size=9.0, color="#b45309", anchor="middle", bold=True,
+            pending_opp_tags.append((tag_pt[0], tag_pt[1] - 12.0, line_end[0], line_end[1], opp_txt))
+
+    for ax, ay, lx, ly, opp_txt in pending_opp_tags:
+        tag_x, tag_y, moved = _place_rear_tag(ax, ay, opp_txt, 9.0)
+        if moved or abs(tag_y - ly) > 12.0:
+            prims.append(LinePrim(
+                tag_x, tag_y + 2.5, lx, ly,
+                stroke="#b45309", stroke_width=0.65, dash=(2.0, 2.0),
             ))
-            tw = len(opp_txt) * 5.4 + 6.0
-            rear_label_boxes.append((tag_x - tw * 0.5, tag_y - 10.0, tag_x + tw * 0.5, tag_y + 3.0))
+        prims.append(TextPrim(
+            x=tag_x, y=tag_y, text=opp_txt,
+            font_size=9.0, color="#b45309", anchor="middle", bold=True,
+        ))
 
     # ── 7b. Collision-Free BACK: rabbet / dado Label Placement ────────────
     if back_capture_tag and rabbet_gy0 is not None:
@@ -3722,7 +4113,7 @@ def build_face_mortise_card(
         # Build candidate points: first in clear gaps above the rear edge, then inside the open rear wood bay
         bat_xs = sorted(
             _coord_to_x(float(getattr(r, "batten_offset", getattr(r, "offset", 0.0))))
-            for r in mid_sorted
+            for r in dim_rows
         )
         stops = [L * 0.14] + [bx for bx in bat_xs if L * 0.14 < bx < L * 0.86] + [L * 0.86]
         gap_fracs = sorted(
@@ -3732,8 +4123,9 @@ def build_face_mortise_card(
         cand_fracs = list(gap_fracs) + [0.58, 0.76, 0.30, 0.68, 0.42, 0.82]
 
         chosen_bk: Optional[tuple[float, float, Optional[Pt2]]] = None
-        # Pass A: cleanly above the rear edge (zero overlap with end labels / batten tags)
-        for dy_off in (10.0, 20.0):
+        bk_avoid_boxes = list(rear_label_boxes) + list(batten_rear_boxes)
+        # Pass A: cleanly above the rear edge (zero overlap with end labels / batten tags / grey battens)
+        for dy_off in (10.0, 20.0, 29.0):
             for frac in cand_fracs:
                 pt_edge = to_canvas((L * frac, D, t_vis))
                 cx = min(max(pt_edge[0], 8.0 + bk_w * 0.5), canvas_w - 8.0 - bk_w * 0.5)
@@ -3741,13 +4133,13 @@ def build_face_mortise_card(
                 if cy - bk_h * 0.7 < header_h + 2.0:
                     continue
                 box = (cx - bk_w * 0.5, cy - 9.5, cx + bk_w * 0.5, cy + 2.5)
-                if not any(_rects_overlap(box, rb, pad=2.5) for rb in rear_label_boxes):
+                if not any(_rects_overlap(box, rb, pad=2.5) for rb in bk_avoid_boxes):
                     chosen_bk = (cx, cy, None)
                     break
             if chosen_bk is not None:
                 break
 
-        # Pass B: inside the open upper-rear wood bay (prefer right bay, well clear of left ruler & edges)
+        # Pass B: inside the open upper-rear wood bay (prefer right bay, well clear of left ruler, edges & battens)
         if chosen_bk is None:
             in_txt = back_capture_tag if not wide_card else bk_txt
             in_w = len(in_txt) * 5.4 + 6.0
@@ -3763,22 +4155,29 @@ def build_face_mortise_card(
                 pt_ch = to_canvas((x_cand, 0.5 * (rabbet_gy0 + D), t_vis))
                 # Clamp inside the actual wood slab's left/right edges at y_in!
                 slab_lx = to_canvas((0.0, y_in, t_vis))[0] + 6.0
-                slab_rx = to_canvas((L, y_in, t_vis))[0] - (14.0 if right_flush_mm is not None else 6.0)
+                slab_rx = to_canvas((L, y_in, t_vis))[0] - (14.0 if right_end_info is not None else 6.0)
                 cx = min(max(pt_in[0], slab_lx + in_w * 0.5), slab_rx - in_w * 0.5)
                 cy = pt_in[1] + 4.0
                 box = (cx - in_w * 0.5, cy - 9.5, cx + in_w * 0.5, cy + 2.5)
-                if not any(_rects_overlap(box, rb, pad=2.0) for rb in rear_label_boxes):
+                if not any(_rects_overlap(box, rb, pad=2.0) for rb in bk_avoid_boxes):
                     bk_txt = in_txt
                     chosen_bk = (cx, cy, pt_ch)
                     break
 
         if chosen_bk is None:
             bk_txt = back_capture_tag if not wide_card else bk_txt
-            pt_in = to_canvas((L * 0.72, max(D * 0.48, rabbet_gy0 - D * 0.22), t_vis))
+            y_in_fb = max(D * 0.48, rabbet_gy0 - D * 0.22)
+            # Pick widest open bay midpoint rather than a hardcoded X that could land on a flipped batten
+            bay_stops_fb = [L * 0.14] + [bx for bx in bat_xs if L * 0.14 < bx < L * 0.86] + [L * 0.86]
+            best_x = max(
+                ((0.5 * (g0 + g1), g1 - g0) for g0, g1 in zip(bay_stops_fb[:-1], bay_stops_fb[1:])),
+                key=lambda item: item[1],
+            )[0]
+            pt_in = to_canvas((best_x, y_in_fb, t_vis))
             chosen_bk = (
                 min(max(pt_in[0], 50.0), canvas_w - 36.0),
                 pt_in[1] + 4.0,
-                to_canvas((L * 0.72, 0.5 * (rabbet_gy0 + D), t_vis)),
+                to_canvas((best_x, 0.5 * (rabbet_gy0 + D), t_vis)),
             )
 
         bk_cx, bk_cy, bk_tgt = chosen_bk
@@ -3795,44 +4194,76 @@ def build_face_mortise_card(
 
     # ── 8. Horizontal Tape-Measure Dimension Tiers (Zero Diagonal Slash-Throughs!) ─
     placed_dim_boxes: list[tuple[float, float, float, float]] = []
+    witness_xs: list[float] = []
     p_fl_bot = to_canvas((0.0, 0.0, 0.0))
     p_fr_bot = to_canvas((L, 0.0, 0.0))
     front_low_y = max(p_fl_bot[1], p_fr_bot[1])
+    base_tier_y = front_low_y + (15.0 if wide_card else 12.0)
 
-    if mid_sorted:
+    if dim_rows:
         p_datum_front = to_canvas((datum_x, 0.0, 0.0))
         datum_sx = p_datum_front[0]
-        base_tier_y = front_low_y + (15.0 if wide_card else 12.0)
+        witness_xs.append(datum_sx)
 
-        tier_specs: list[tuple[float, float, float, str, float, float]] = []
-        for t_idx, r in enumerate(mid_sorted):
+        tier_specs: list[tuple[float, float, float, str, str, str, float, float]] = []
+        for t_idx, r in enumerate(dim_rows):
             r_bat = float(getattr(r, "batten_offset", getattr(r, "offset", 0.0)))
             r_ll = float(getattr(r, "layout_line", r_bat))
             r_off = float(getattr(r, "offset", r_bat + ref_offset_mm))
             x_bat = _coord_to_x(r_bat)
+            x_slot = _coord_to_x(r_off)
+            bench_bside = "left" if x_slot >= x_bat else "right"
+
+            r_lbl_low = str(getattr(r, "label", "")).lower()
+            side_only_sfx = ""
+            if canonical == "side" and not side_hand_norm:
+                if "left side only" in r_lbl_low:
+                    side_only_sfx = " [L ONLY]"
+                elif "right side only" in r_lbl_low:
+                    side_only_sfx = " [R ONLY]"
+
             p_bat_front = to_canvas((x_bat, 0.0, 0.0))
             bat_sx = p_bat_front[0]
+            witness_xs.append(bat_sx)
             ty_px = base_tier_y + t_idx * (tier_step_px if wide_card else 28.0)
 
+            short_txt = f"{_fmt_mm(r_bat)} mm ({_fmt_inch(r_bat)}) · slot {_fmt_mm(r_off)}{side_only_sfx}"
             if abs(r_bat - r_ll) > 0.05:
-                dim_txt = (
-                    f"{_fmt_mm(r_bat)} mm ({_fmt_inch(r_bat)}) · "
-                    f"line {_fmt_mm(r_ll)} · slot {_fmt_mm(r_off)}"
-                    if wide_card else
-                    f"{_fmt_mm(r_bat)} ({_fmt_inch(r_bat)}) · slot {_fmt_mm(r_off)}"
+                compact_txt = (
+                    f"{_fmt_mm(r_bat)} ({_fmt_inch(r_bat)}) · "
+                    f"line {_fmt_mm(r_ll)} · slot {_fmt_mm(r_off)}{side_only_sfx}"
                 )
-            elif wide_card and n_tiers <= 2:
-                bside = str(getattr(r, "batten_side", "") or "")
-                bside_s = f"batten {bside} · " if bside and bside != "end" else ""
                 dim_txt = (
                     f"{_fmt_mm(r_bat)} mm ({_fmt_inch(r_bat)}) · "
-                    f"{bside_s}slot {_fmt_mm(r_off)}"
+                    f"line {_fmt_mm(r_ll)} · slot {_fmt_mm(r_off)}{side_only_sfx}"
+                    if wide_card else
+                    f"{_fmt_mm(r_bat)} ({_fmt_inch(r_bat)}) · slot {_fmt_mm(r_off)}{side_only_sfx}"
                 )
             else:
-                dim_txt = f"{_fmt_mm(r_bat)} mm ({_fmt_inch(r_bat)}) · slot {_fmt_mm(r_off)}"
+                full_bside_txt = (
+                    f"{_fmt_mm(r_bat)} mm ({_fmt_inch(r_bat)}) · "
+                    f"batten {bench_bside} · slot {_fmt_mm(r_off)}{side_only_sfx}"
+                )
+                compact_txt = (
+                    f"{_fmt_mm(r_bat)} ({_fmt_inch(r_bat)}) · "
+                    f"batten {bench_bside} · slot {_fmt_mm(r_off)}{side_only_sfx}"
+                )
+                if wide_card:
+                    if n_tiers <= 3 and (len(full_bside_txt) * 9.0 * 0.54 + 12.0 <= canvas_w - 18.0):
+                        dim_txt = full_bside_txt
+                    else:
+                        dim_txt = short_txt
+                else:
+                    if (
+                        (side_hand_norm or canonical in ("top", "column_divider"))
+                        and (len(compact_txt) * 9.0 * 0.54 + 12.0 <= canvas_w - 16.0)
+                    ):
+                        dim_txt = compact_txt
+                    else:
+                        dim_txt = short_txt
 
-            pw = max(44.0, len(dim_txt) * 9.0 * 0.59 + 12.0)
-            tier_specs.append((bat_sx, p_bat_front[1], ty_px, dim_txt, pw, 14.2))
+            pw = max(44.0, len(dim_txt) * 9.0 * 0.54 + 12.0)
+            tier_specs.append((bat_sx, p_bat_front[1], ty_px, dim_txt, compact_txt, short_txt, pw, 14.2))
 
         # Pass 1: Vertical dashed witness lines + strictly HORIZONTAL dimension arrows (ALL drawn BEFORE pills!)
         last_tier_y = tier_specs[-1][2]
@@ -3840,7 +4271,7 @@ def build_face_mortise_card(
             datum_sx, p_datum_front[1], datum_sx, last_tier_y + 3.0,
             stroke=_DIM_COLOR, stroke_width=0.8, dash=(2.5, 2.0),
         ))
-        for bat_sx, bat_sy, ty_px, _txt, _pw, _ph in tier_specs:
+        for bat_sx, bat_sy, ty_px, _txt, _ctxt, _stxt, _pw, _ph in tier_specs:
             prims.append(LinePrim(
                 bat_sx, bat_sy, bat_sx, ty_px + 3.0,
                 stroke=_FACE_MORTISE_COLOR, stroke_width=0.85, dash=(2.5, 2.0),
@@ -3850,30 +4281,53 @@ def build_face_mortise_card(
                 color="#1e293b", stroke_width=1.0, head_size=4.6,
             )
 
-        # Pass 2: White-backed horizontal dimension pills drawn ON TOP (zero slash-throughs, both arrowheads visible!)
-        for bat_sx, _bat_sy, ty_px, dim_txt, pw, ph in tier_specs:
+        # Pass 2: White-backed horizontal dimension pills drawn ON TOP (zero slash-throughs, zero tier overlap!)
+        max_pill_bottom = canvas_h - footer_h - opp_note_h - 2.0
+        for bat_sx, _bat_sy, ty_px, dim_txt, compact_txt, short_txt, pw, ph in tier_specs:
             x_lo, x_hi = min(datum_sx, bat_sx), max(datum_sx, bat_sx)
             span_px = x_hi - x_lo
-            if span_px >= pw + 12.0:
-                # Wide span: center pill directly ON the horizontal arrow (both arrowheads stay 100% clear)
-                mx = 0.5 * (x_lo + x_hi)
-                my = ty_px
-            elif wide_card and (x_hi + 8.0 + pw <= canvas_w - 7.0):
-                # Narrow span on wide card: park pill cleanly to the RIGHT of the arrow with crisp leader!
-                mx = x_hi + 8.0 + pw * 0.5
-                my = ty_px
-                prims.append(LinePrim(x_hi, ty_px, x_hi + 8.0, ty_px, stroke="#1e293b", stroke_width=0.9))
-            elif wide_card and (x_lo - 8.0 - pw >= 7.0):
-                mx = x_lo - 8.0 - pw * 0.5
-                my = ty_px
-                prims.append(LinePrim(x_lo - 8.0, ty_px, x_lo, ty_px, stroke="#1e293b", stroke_width=0.9))
-            else:
-                # Compact card narrow span: center pill cleanly BELOW the unobstructed arrow (zero stray stubs!)
+
+            def _try_inline(cand_pw: float) -> Optional[tuple[float, float, Optional[tuple[float, float]]]]:
+                if span_px >= cand_pw + 12.0:
+                    return (0.5 * (x_lo + x_hi), ty_px, None)
+                if wide_card and (x_hi + 8.0 + cand_pw <= canvas_w - 7.0):
+                    return (x_hi + 8.0 + cand_pw * 0.5, ty_px, (x_hi, x_hi + 8.0))
+                if wide_card and (x_lo - 8.0 - cand_pw >= 7.0):
+                    return (x_lo - 8.0 - cand_pw * 0.5, ty_px, (x_lo - 8.0, x_lo))
+                return None
+
+            placed = _try_inline(pw)
+            if placed is None and wide_card and n_tiers > 1:
+                # On multi-tier wide cards, try compact_txt (keeps batten left/right or line) then short_txt inline
+                for alt_txt in (compact_txt, short_txt):
+                    if alt_txt == dim_txt:
+                        continue
+                    alt_pw = max(44.0, len(alt_txt) * 9.0 * 0.54 + 12.0)
+                    placed_alt = _try_inline(alt_pw)
+                    if placed_alt is not None:
+                        dim_txt = alt_txt
+                        pw = alt_pw
+                        placed = placed_alt
+                        break
+
+            if placed is not None:
+                mx, my, leader = placed
+                if leader is not None:
+                    prims.append(LinePrim(leader[0], ty_px, leader[1], ty_px, stroke="#1e293b", stroke_width=0.9))
+            elif wide_card and n_tiers > 1:
+                # Multi-tier wide card fallback: keep pill strictly on its own tier Y so it NEVER collides with adjacent tiers!
+                if short_txt != dim_txt:
+                    dim_txt = short_txt
+                    pw = max(44.0, len(dim_txt) * 9.0 * 0.54 + 12.0)
                 mx = min(max(0.5 * (x_lo + x_hi), 7.0 + pw * 0.5), canvas_w - 7.0 - pw * 0.5)
-                my = min(ty_px + 12.5, canvas_h - footer_h - ph * 0.5 - 2.0)
+                my = ty_px
+            else:
+                # Single-tier or compact card narrow span: center pill cleanly BELOW the unobstructed arrow
+                mx = min(max(0.5 * (x_lo + x_hi), 7.0 + pw * 0.5), canvas_w - 7.0 - pw * 0.5)
+                my = min(ty_px + 12.5, max_pill_bottom - ph * 0.5)
 
             mx = min(max(mx, 7.0 + pw * 0.5), canvas_w - 7.0 - pw * 0.5)
-            my = min(max(my, header_h + ph * 0.5 + 4.0), canvas_h - footer_h - ph * 0.5 - 2.0)
+            my = min(max(my, header_h + ph * 0.5 + 4.0), max_pill_bottom - ph * 0.5)
             box = (mx - pw * 0.5, my - ph * 0.5, mx + pw * 0.5, my + ph * 0.5)
             placed_dim_boxes.append(box)
             prims.append(RectPrim(
@@ -3885,33 +4339,70 @@ def build_face_mortise_card(
                 font_size=9.0, color="#1f2933", anchor="middle", bold=True,
             ))
 
+    if opp_mid_rows:
+        opp_face = str(getattr(opp_mid_rows[0], "face_side", "other face") or "other face")
+        opp_items = [
+            f"{_short_mortise_row_tag(str(getattr(r, 'label', '')), include_side_only=include_side_only_tag)}"
+            f" @ {_fmt_mm(float(getattr(r, 'batten_offset', getattr(r, 'offset', 0.0))))}"
+            f" (slot {_fmt_mm(float(getattr(r, 'offset', 0.0)))})"
+            for r in opp_mid_rows
+        ]
+        opp_summary = f"Other face (FLIP to {opp_face}): " + " · ".join(opp_items)
+        max_opp_chars = 96 if wide_card else 48
+        if len(opp_summary) > max_opp_chars:
+            opp_summary = opp_summary[: max_opp_chars - 3] + "..."
+        opp_y = canvas_h - footer_h - 4.0
+        prims.append(TextPrim(
+            x=9.0, y=opp_y, text=opp_summary,
+            font_size=9.0, color="#b45309", anchor="start", bold=True,
+        ))
+
     # ── 9. FRONT Edge Badge (Always OUTSIDE the panel face, Zero Overlap!) ─
-    if not mid_sorted:
+    if not dim_rows:
         p_fr = to_canvas((L * 0.5, 0.0, 0.0))
         prims.append(ArrowPrim(
-            p_fr[0] + 6.0, min(canvas_h - footer_h - 9.0, p_fr[1] + 20.0),
+            p_fr[0] + 6.0, min(canvas_h - footer_h - opp_note_h - 9.0, p_fr[1] + 20.0),
             p_fr[0] + 1.0, p_fr[1] + 4.0,
             color=_FRONT_BAND_COLOR, stroke_width=1.4, head_size=4.6,
         ))
         prims.append(TextPrim(
-            x=p_fr[0] + 12.0, y=min(canvas_h - footer_h - 4.0, p_fr[1] + 20.0),
+            x=p_fr[0] + 12.0, y=min(canvas_h - footer_h - opp_note_h - 4.0, p_fr[1] + 20.0),
             text="FRONT EDGE (0)", font_size=9.0, color=_FRONT_BAND_COLOR,
             anchor="start", bold=True,
         ))
     else:
-        # Place FRONT EDGE cleanly OUTSIDE the panel below the clear front edge (away from datum witness line!)
-        fr_x_frac = 0.22 if flip_x else 0.86
-        p_fr = to_canvas((L * fr_x_frac, 0.0, 0.0))
-        fx = min(max(p_fr[0], 38.0), canvas_w - 38.0)
-        fy = p_fr[1] + 11.5
-        fr_box = (fx - 32.0, fy - 9.0, fx + 32.0, fy + 2.5)
-        if any(_rects_overlap(fr_box, db, pad=1.5) for db in placed_dim_boxes):
-            # Try slightly closer to the front corner along the blue edge (still outside the panel!)
-            p_fr2 = to_canvas((L * (0.14 if flip_x else 0.90), 0.0, 0.0))
-            fx = min(max(p_fr2[0], 36.0), canvas_w - 36.0)
-            fy = p_fr2[1] + 10.5
+        # Place FRONT EDGE cleanly OUTSIDE the panel below the clear front edge, avoiding witness lines & pills
+        cand_fracs_fr = (0.82, 0.70, 0.56, 0.42, 0.24, 0.14) if flip_x else (0.86, 0.74, 0.60, 0.44, 0.28, 0.16)
+        chosen_fr: Optional[tuple[float, float]] = None
+
+        def _front_edge_xy(frac: float) -> tuple[float, float]:
+            p_c = to_canvas((L * frac, 0.0, 0.0))
+            # Account for left-sloping front edge under the left end of "FRONT EDGE"
+            p_l = to_canvas((max(0.0, L * (frac - 0.09)), 0.0, 0.0))
+            fx_c = min(max(p_c[0], 38.0), canvas_w - 38.0)
+            fy_c = max(p_c[1], p_l[1]) + 10.5
+            return fx_c, fy_c
+
+        for frac in cand_fracs_fr:
+            fx, fy = _front_edge_xy(frac)
+            fr_box = (fx - 31.0, fy - 8.5, fx + 31.0, fy + 2.5)
+            hits_dim = any(_rects_overlap(fr_box, db, pad=1.5) for db in placed_dim_boxes)
+            hits_arrow = (fy + 2.0 > base_tier_y - 2.5)
+            hits_witness = any(abs(fx - wx) < 34.0 for wx in witness_xs)
+            if not hits_dim and not hits_arrow and not hits_witness:
+                chosen_fr = (fx, fy)
+                break
+        if chosen_fr is None:
+            for frac in cand_fracs_fr:
+                fx, fy = _front_edge_xy(frac)
+                fr_box = (fx - 31.0, fy - 8.5, fx + 31.0, fy + 2.5)
+                if not any(_rects_overlap(fr_box, db, pad=1.5) for db in placed_dim_boxes):
+                    chosen_fr = (fx, fy)
+                    break
+        if chosen_fr is None:
+            chosen_fr = _front_edge_xy(0.82 if flip_x else 0.86)
         prims.append(TextPrim(
-            x=fx, y=fy, text="FRONT EDGE",
+            x=chosen_fr[0], y=chosen_fr[1], text="FRONT EDGE",
             font_size=9.0, color=_FRONT_BAND_COLOR, anchor="middle", bold=True,
         ))
 
@@ -3968,25 +4459,29 @@ def build_face_mortise_card(
         if end_rows else ""
     )
     if wide_card:
-        key_txt = (
-            f"Solid = TIGHT (front) · Hollow = SLOTTED · Grey bar = clamp batten{end_note}"
-            if mid_sorted else
-            f"Solid = TIGHT (front) · Hollow = SLOTTED · Plunge DOWN flush to end{end_note}"
-        )
+        if dim_rows:
+            key_txt = f"Solid = TIGHT (front) · Hollow = SLOTTED · Grey bar = clamp batten{end_note}"
+        elif has_thin_end_spacer:
+            key_txt = f"Solid = TIGHT (front) · Hollow = SLOTTED · Spacer PAST end for thin stock{end_note}"
+        else:
+            key_txt = f"Solid = TIGHT (front) · Hollow = SLOTTED · Plunge DOWN flush to end{end_note}"
     else:
-        key_txt = (
-            "*TIGHT · Hollow=SLOTTED · Grey=batten"
-            if mid_sorted else
-            "*TIGHT · Hollow=SLOTTED · Flush to end"
-        )
+        if dim_rows:
+            key_txt = "*TIGHT · Hollow=SLOTTED · Grey=batten"
+        elif has_thin_end_spacer:
+            key_txt = "*TIGHT · Hollow=SLOTTED · Spacer PAST end"
+        else:
+            key_txt = "*TIGHT · Hollow=SLOTTED · Flush to end"
     prims.append(TextPrim(
         x=8.0, y=canvas_h - 6.8, text=key_txt,
         font_size=9.0, color="#475569", anchor="start", bold=False,
     ))
 
     cap_parts = [f"Machined face up ({_fmt_mm(L)}x{_fmt_mm(D)} mm);"]
-    if mid_sorted:
-        cap_parts.append(f"clamp batten at {', '.join(_fmt_mm(float(r.batten_offset)) for r in mid_sorted)} mm.")
+    if dim_rows:
+        cap_parts.append(f"clamp batten at {', '.join(_fmt_mm(float(r.batten_offset)) for r in dim_rows)} mm.")
+    elif has_thin_end_spacer:
+        cap_parts.append("use spacer past panel ends from FRONT.")
     else:
         cap_parts.append("plunge flush to panel ends from FRONT.")
     return StepDiagram(
