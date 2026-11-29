@@ -461,8 +461,21 @@ def test_dado_rabbet_verified_joinery_false_with_caveat():
     assert verify_assembly(asm) == []
 
 
-def test_qqq_and_rabbet_wall_invariants():
-    """Joinery-spec invariants catch thin QQQ front/back and thin rabbet walls."""
+@pytest.mark.parametrize("capture", ("rabbet", "dado", "half_lap"))
+def test_dado_rabbet_with_non_pocket_back_capture_no_false_positive(capture):
+    """DADO_RABBET + non-pocket back_capture skips carcass-back overlap checks."""
+    cfg = _base_cfg(
+        carcass_joinery=CarcassJoinery.DADO_RABBET,
+        back_capture=capture,
+        back_thickness=12.0 if capture == "half_lap" else 6.0,
+    )
+    asm = compile_cabinet(cfg)
+    assert asm.verified_joinery is False
+    assert verify_assembly(asm) == []
+
+
+def test_qqq_rabbet_and_bottom_groove_wall_invariants():
+    """Joinery-spec invariants catch thin QQQ front/back, thin rabbet walls, and deep bottom grooves."""
     # Rabbet too deep into 18 mm side (18 - 14 = 4 mm < 6 mm min wall)
     cfg_thin_wall = _base_cfg(back_capture="rabbet", back_rabbet_depth=14.0)
     asm_thin = compile_cabinet(cfg_thin_wall)
@@ -476,6 +489,19 @@ def test_qqq_and_rabbet_wall_invariants():
     thin_sf = AABB(sf.bbox.x0, sf.bbox.y0, sf.bbox.z0, sf.bbox.x1, sf.bbox.y0 + 8.0, sf.bbox.z1)
     asm_qqq_bad = _replace_panel(asm_qqq, sf.id, bbox=thin_sf)
     assert any(i.code == "joint_spec_invariant" for i in verify_assembly(asm_qqq_bad))
+
+    # Drawer bottom penetrating 10 mm into 12 mm side (leaves 2 mm < 3 mm wall)
+    asm_bot = compile_cabinet(_base_cfg())
+    bot = asm_bot.panel_by_id("bay0_slot0_drawer_bottom")
+    assert bot is not None
+    over_bot = AABB(
+        bot.bbox.x0 - 4.0, bot.bbox.y0, bot.bbox.z0,
+        bot.bbox.x1 + 4.0, bot.bbox.y1, bot.bbox.z1,
+    )
+    asm_bot_bad = _replace_panel(asm_bot, bot.id, bbox=over_bot)
+    codes = {i.code for i in verify_assembly(asm_bot_bad)}
+    assert "joint_spec_invariant" in codes
+    assert "joint_overlap_mismatch" in codes
 
 
 # ─── 4. Immutability, DAG purity & performance ────────────────────────────────

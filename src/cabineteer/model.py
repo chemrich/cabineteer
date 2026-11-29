@@ -49,6 +49,9 @@ DEFAULT_TOL_MM: float = 0.05
 #: Minimum remaining wall thickness (mm) behind a back rabbet or dado capture.
 MIN_CAPTURE_WALL_MM: float = 6.0
 
+#: Minimum remaining wall thickness (mm) outboard of a drawer bottom groove.
+MIN_DRAWER_GROOVE_WALL_MM: float = 3.0
+
 #: Minimum back panel thickness (mm) for a half-lap back capture.
 HALF_LAP_MIN_BACK_MM: float = 9.0
 
@@ -582,7 +585,6 @@ def compile_cabinet(
         ))
 
         if verified_joinery:
-            by_id_tmp = {pn.id: pn for pn in panels}
             if geo.capture == "pocket":
                 mates.append(Mate("side_L", "back", "butt_contact", contact_plane="x"))
                 mates.append(Mate("side_R", "back", "butt_contact", contact_plane="x"))
@@ -593,22 +595,28 @@ def compile_cabinet(
                     contact_plane="z" if under_top else "y",
                 ))
             else:
-                # rabbet / half_lap / dado — interlocking overlap boxes on all 4 perimeter panels
+                # rabbet / half_lap / dado — expected overlap boxes derived from
+                # the declared back-capture geometry (never from bbox intersection).
                 eng = float(geo.engagement)
+                y0_exp = cab_d - float(geo.setback) - back_t
+                y1_exp = cab_d - float(geo.setback)
+                z0_exp = bot_t - eng
+                z1_exp = cab_h - top_t + eng
+                tb_x0 = (side_t - eng) if miter else side_t
+                tb_x1 = (cab_w - side_t + eng) if miter else (cab_w - side_t)
                 common_meta = (
                     ("engagement", eng),
                     ("capture", geo.capture),
                     ("setback", float(geo.setback)),
                     ("back_thickness", back_t),
                 )
-                for host_id, axis_idx in (
-                    ("side_L", 0),
-                    ("side_R", 0),
-                    ("bottom", 2),
-                    ("top", 2),
-                ):
-                    host = by_id_tmp[host_id]
-                    exp_ov = host.bbox.intersection_box(back_bbox)
+                capture_boxes = (
+                    ("side_L", 0, AABB(side_t - eng, y0_exp, z0_exp, side_t, y1_exp, z1_exp)),
+                    ("side_R", 0, AABB(cab_w - side_t, y0_exp, z0_exp, cab_w - side_t + eng, y1_exp, z1_exp)),
+                    ("bottom", 2, AABB(tb_x0, y0_exp, bot_t - eng, tb_x1, y1_exp, bot_t)),
+                    ("top", 2, AABB(tb_x0, y0_exp, cab_h - top_t, tb_x1, y1_exp, cab_h - top_t + eng)),
+                )
+                for host_id, axis_idx, exp_ov in capture_boxes:
                     mates.append(Mate(
                         host_id,
                         "back",
@@ -720,15 +728,16 @@ def compile_cabinet(
                 ),
             ])
 
-            # 4 corner mates
-            corner_pairs = (
-                (id_sl, bb_sl, id_sf, bb_sf),
-                (id_sr, bb_sr, id_sf, bb_sf),
-                (id_sl, bb_sl, id_bk, bb_bk),
-                (id_sr, bb_sr, id_bk, bb_bk),
-            )
+            # 4 corner mates — expected overlaps derived from declared joinery spec
+            bw = float(dcfg.box_width)
+            bd = float(dcfg.box_depth)
             if jspec.style == DrawerJoineryStyle.BUTT:
-                for sid, _sbb, fid, _fbb in corner_pairs:
+                for sid, fid in (
+                    (id_sl, id_sf),
+                    (id_sr, id_sf),
+                    (id_sl, id_bk),
+                    (id_sr, id_bk),
+                ):
                     mates.append(Mate(sid, fid, "butt_contact", contact_plane="x"))
             else:
                 kind_map = {
@@ -737,29 +746,58 @@ def compile_cabinet(
                     DrawerJoineryStyle.DRAWER_LOCK: "drawer_lock",
                 }
                 mkind = kind_map[jspec.style]
+                lip = float(jspec.lip)
+                eng_x = float(jspec.engagement_x)
                 cmeta: tuple[tuple[str, Any], ...] = (
-                    ("lip", float(jspec.lip)),
+                    ("lip", lip),
                     ("groove", float(dcfg.bottom_dado_depth)),
-                    ("engagement_x", float(jspec.engagement_x)),
+                    ("engagement_x", eng_x),
                 )
-                for sid, sbb, fid, fbb in corner_pairs:
+                if jspec.laps_front:
+                    corner_boxes = (
+                        (id_sl, id_sf, AABB(pl.x, pl.y + lip, pl.z, pl.x + bt, pl.y + fbt, pl.z + bh)),
+                        (id_sr, id_sf, AABB(pl.x + bw - bt, pl.y + lip, pl.z, pl.x + bw, pl.y + fbt, pl.z + bh)),
+                        (id_sl, id_bk, AABB(pl.x, pl.y + bd - fbt, pl.z, pl.x + bt, pl.y + bd - lip, pl.z + bh)),
+                        (id_sr, id_bk, AABB(pl.x + bw - bt, pl.y + bd - fbt, pl.z, pl.x + bw, pl.y + bd - lip, pl.z + bh)),
+                    )
+                else:
+                    corner_boxes = (
+                        (id_sl, id_sf, AABB(pl.x + bt - eng_x, pl.y, pl.z, pl.x + bt, pl.y + fbt, pl.z + bh)),
+                        (id_sr, id_sf, AABB(pl.x + bw - bt, pl.y, pl.z, pl.x + bw - bt + eng_x, pl.y + fbt, pl.z + bh)),
+                        (id_sl, id_bk, AABB(pl.x + bt - eng_x, pl.y + bd - fbt, pl.z, pl.x + bt, pl.y + bd, pl.z + bh)),
+                        (id_sr, id_bk, AABB(pl.x + bw - bt, pl.y + bd - fbt, pl.z, pl.x + bw - bt + eng_x, pl.y + bd, pl.z + bh)),
+                    )
+                for sid, fid, exp_ov in corner_boxes:
                     mates.append(Mate(
                         sid, fid, mkind,
-                        expected_overlap=sbb.intersection_box(fbb),
+                        expected_overlap=exp_ov,
                         meta=cmeta,
                     ))
 
-            # 4 bottom-groove mates
-            for wall_id, wall_bb in (
-                (id_sl, bb_sl),
-                (id_sr, bb_sr),
-                (id_sf, bb_sf),
-                (id_bk, bb_bk),
-            ):
+            # 4 bottom-groove mates — expected overlaps derived from dado depth & inset
+            dado = float(dcfg.bottom_dado_depth)
+            inset = float(dcfg.bottom_dado_inset)
+            gz0 = pl.z + inset
+            gz1 = gz0 + dbot_t
+            bot_x0_exp = pl.x + bt - dado
+            bot_x1_exp = pl.x + bw - bt + dado
+            bot_y0_exp = pl.y + fbt - dado
+            bot_y1_exp = pl.y + bd - fbt + dado
+            side_y0_exp = pl.y + (float(jspec.lip) if jspec.laps_front else 0.0)
+            side_y1_exp = pl.y + bd - (float(jspec.lip) if jspec.laps_front else 0.0)
+            fb_x0_exp = pl.x + (0.0 if jspec.laps_front else (bt - float(jspec.engagement_x)))
+            fb_x1_exp = pl.x + bw - (0.0 if jspec.laps_front else (bt - float(jspec.engagement_x)))
+            groove_boxes = (
+                (id_sl, 0, AABB(bot_x0_exp, max(bot_y0_exp, side_y0_exp), gz0, pl.x + bt, min(bot_y1_exp, side_y1_exp), gz1)),
+                (id_sr, 0, AABB(pl.x + bw - bt, max(bot_y0_exp, side_y0_exp), gz0, bot_x1_exp, min(bot_y1_exp, side_y1_exp), gz1)),
+                (id_sf, 1, AABB(max(bot_x0_exp, fb_x0_exp), bot_y0_exp, gz0, min(bot_x1_exp, fb_x1_exp), pl.y + fbt, gz1)),
+                (id_bk, 1, AABB(max(bot_x0_exp, fb_x0_exp), pl.y + bd - fbt, gz0, min(bot_x1_exp, fb_x1_exp), bot_y1_exp, gz1)),
+            )
+            for wall_id, wall_axis, exp_ov in groove_boxes:
                 mates.append(Mate(
                     id_bt, wall_id, "bottom_groove",
-                    expected_overlap=bb_bt.intersection_box(wall_bb),
-                    meta=(("dado_depth", float(dcfg.bottom_dado_depth)),),
+                    expected_overlap=exp_ov,
+                    meta=(("dado_depth", dado), ("wall_axis", wall_axis)),
                 ))
 
     # ── 3. Show faces, doors, and cap strips from face_layout ─────────────────
@@ -910,8 +948,8 @@ def verify_assembly(assembled: AssembledCabinet) -> list[DryFitIssue]:
             pb = panels[j]
             if (
                 not assembled.verified_joinery
-                and pa.role == "carcass"
-                and pb.role == "carcass"
+                and pa.role in ("carcass", "back")
+                and pb.role in ("carcass", "back")
             ):
                 continue
             mate = mate_by_pair.get(frozenset((pa.id, pb.id)))
@@ -1109,6 +1147,25 @@ def _check_joint_spec_invariants(
                     panel_ids=(pa.id, pb.id),
                     measured=back_t,
                     limit=HALF_LAP_MIN_BACK_MM,
+                ))
+
+    elif m.kind == "bottom_groove":
+        wall_axis = m.get_meta("wall_axis")
+        if wall_axis is not None and actual is not None:
+            wall_t = pb.bbox.size[wall_axis]
+            groove_d = actual.size[wall_axis]
+            wall_left = wall_t - groove_d
+            if wall_left < MIN_DRAWER_GROOVE_WALL_MM - tol:
+                issues.append(DryFitIssue(
+                    severity="error",
+                    code="joint_spec_invariant",
+                    message=(
+                        f"Drawer bottom groove in '{pb.id}' leaves only "
+                        f"{wall_left:.2f} mm wall (< {MIN_DRAWER_GROOVE_WALL_MM:g} mm)."
+                    ),
+                    panel_ids=(pa.id, pb.id),
+                    measured=wall_left,
+                    limit=MIN_DRAWER_GROOVE_WALL_MM,
                 ))
 
     elif m.kind == "miter_corner":
