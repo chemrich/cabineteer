@@ -268,6 +268,9 @@ _p(CabinetPreset(
         adj_shelf_holes=True,
         # Pin rows must span the full 2100 mm carcass ("holes throughout") —
         # the CabinetConfig default end_z (640) covers only base cabinets.
+        # Start on a System-32 multiple (64 mm) so front pins clear the Blum
+        # 173L8100 hinge-plate pilots at y = 37 mm.
+        shelf_pin_start_z=64.0,
         shelf_pin_end_z=2000.0,
         drawer_slide="blum_tandem_550h",
         door_hinge="blum_clip_top_blumotion_110_full",
@@ -676,8 +679,9 @@ _p(CabinetPreset(
         ],
         adj_shelf_holes=True,
         # Pin rows cover the door compartment (spans 268–1882 mm above the
-        # base drawers), not the CabinetConfig default 80–640 base range.
-        shelf_pin_start_z=350.0,
+        # base drawers), offset from the Blum 173L8100 hinge-plate pilots at
+        # y = 37 mm so pins never figure-8 into mounting-plate bores.
+        shelf_pin_start_z=339.0,
         shelf_pin_end_z=1800.0,
         drawer_slide="blum_tandem_550h",
         door_hinge="blum_clip_top_blumotion_110_full",
@@ -711,17 +715,16 @@ _p(CabinetPreset(
         height=1350,
         depth=450,
         # Openings sum to 1296 = the 1314 mm interior less the 18 mm floor
-        # under the top door. Bottom-to-top: 6 drawers (4×186 + 2×185 =
-        # 1114) + 1 top door (182); the door compartment gives up the floor
-        # it stands on, so the drawer series stays regular.
+        # under the top door. Bottom-to-top: 6 drawers (6×177 = 1062) + 1 top
+        # door (234, >= 235 mm door height so Blum 110° hinge cups clear).
         openings=[
-            (185, "drawer"),
-            (185, "drawer"),
-            (186, "drawer"),
-            (186, "drawer"),
-            (186, "drawer"),
-            (186, "drawer"),
-            (182, "door"),    # small top compartment — mirror or display
+            (177, "drawer"),
+            (177, "drawer"),
+            (177, "drawer"),
+            (177, "drawer"),
+            (177, "drawer"),
+            (177, "drawer"),
+            (234, "door"),    # small top compartment — mirror or display
         ],
         drawer_slide="blum_tandem_550h",
         door_hinge="blum_clip_top_blumotion_110_full",
@@ -754,10 +757,13 @@ _p(CabinetPreset(
         width=1117.6,
         height=1703.4,   # carcass only — 100 mm legs bring the total to 71"
         depth=533.4,
+        # 19 mm (3/4") sides & center divider so two 9.5 mm half-overlay doors
+        # sharing the center divider clear without colliding (9.5 + 9.5 = 19).
+        side_thickness=19.0,
         openings=[],
         columns=[
             ColumnConfig(
-                width_mm=531.8,
+                width_mm=530.3,
                 openings=(
                     (254.0,  "drawer"),   # 10" bottom
                     (152.4,  "drawer"),   # 6"  middle
@@ -766,7 +772,7 @@ _p(CabinetPreset(
                 ),
             ),
             ColumnConfig(
-                width_mm=531.8,
+                width_mm=530.3,
                 openings=(
                     (254.0,  "drawer"),
                     (152.4,  "drawer"),
@@ -1033,6 +1039,9 @@ _p(CabinetPreset(
             (182, "drawer"),
         ],
         adj_shelf_holes=True,
+        # Start on a System-32 multiple (64 mm) so front pins clear the Blum
+        # 173L8100 hinge-plate pilots at y = 37 mm.
+        shelf_pin_start_z=64.0,
         drawer_slide="blum_tandem_550h",
         door_hinge="blum_clip_top_blumotion_110_full",
         carcass_joinery=CarcassJoinery.DADO_RABBET,

@@ -37,16 +37,20 @@ from cabineteer.joinery import CarcassJoinery, DrawerJoineryStyle
 from cabineteer.model import (
     AABB,
     ALL_ISSUE_CODES,
+    PROJECT_ISSUE_CODES,
     TIER1_ISSUE_CODES,
     TIER2_ISSUE_CODES,
     AssembledCabinet,
+    AssembledProject,
     DryFitIssue,
     MachiningFeature,
     Mate,
     MeasuredOverlay,
     Panel3D,
     compile_cabinet,
+    compile_project,
     verify_assembly,
+    verify_project,
 )
 from cabineteer.presets import PRESETS
 from cabineteer.project import project_from_dict
@@ -734,14 +738,72 @@ TIER2_TRIGGERS = {
     "feature_collision": _trigger_feature_collision,
 }
 
-ALL_TRIGGERS = {**TIER1_TRIGGERS, **TIER2_TRIGGERS}
+def _trigger_worktop_collision() -> AssembledProject:
+    """G4: worktop slab lowered into the top of a pedestal cabinet."""
+    from cabineteer.project import CabinetProject, ProjectCabinet, WorktopSpec
+
+    ped = _base_cfg(width=381.0, height=500.0, depth=457.0, openings=[(133.0, "drawer")])
+    proj = CabinetProject(
+        name="bad_worktop",
+        cabinets=(ProjectCabinet(name="pedestal", config=ped),),
+        worktop=WorktopSpec(
+            width_mm=1200.0,
+            depth_mm=475.0,
+            thickness_mm=18.0,
+            surface_height_mm=550.0,  # 100 mm feet -> z_top=450, z_bot=432 inside 500 mm cab
+            x_offset_mm=0.0,
+            y_offset_mm=-18.0,
+            leg_count=0,
+        ),
+    )
+    return compile_project(proj)
+
+
+def _trigger_worktop_leg_collision() -> AssembledProject:
+    """G4: worktop leg landing inside the left pedestal footprint."""
+    from cabineteer.project import CabinetProject, ProjectCabinet, WorktopSpec
+
+    ped = _base_cfg(width=381.0, height=389.0, depth=457.0, openings=[(133.0, "drawer")])
+    proj = CabinetProject(
+        name="bad_worktop_leg",
+        cabinets=(ProjectCabinet(name="pedestal", config=ped),),
+        worktop=WorktopSpec(
+            width_mm=1219.2,
+            depth_mm=475.0,
+            thickness_mm=18.0,
+            surface_height_mm=508.0,  # clears pedestal top (z_bot=390 > 389)
+            x_offset_mm=0.0,
+            y_offset_mm=-18.0,
+            leg_count=4,              # corners puts left legs at x=60 inside [0, 381] pedestal
+            leg_placement="corners",
+        ),
+    )
+    return compile_project(proj)
+
+
+PROJECT_TRIGGERS = {
+    "worktop_collision": _trigger_worktop_collision,
+    "worktop_leg_collision": _trigger_worktop_leg_collision,
+}
+
+ALL_TRIGGERS = {**TIER1_TRIGGERS, **TIER2_TRIGGERS, **PROJECT_TRIGGERS}
 
 
 def test_all_issue_codes_reachability_manifest_complete():
-    """Every code in ALL_ISSUE_CODES (Tier 1 + Tier 2) has a trigger in ALL_TRIGGERS."""
-    assert ALL_ISSUE_CODES == (TIER1_ISSUE_CODES | TIER2_ISSUE_CODES)
+    """Every code in ALL_ISSUE_CODES (Tier 1 + Tier 2 + project) has a trigger in ALL_TRIGGERS."""
+    assert ALL_ISSUE_CODES == (TIER1_ISSUE_CODES | TIER2_ISSUE_CODES | PROJECT_ISSUE_CODES)
     assert set(TIER2_TRIGGERS.keys()) == TIER2_ISSUE_CODES
+    assert set(PROJECT_TRIGGERS.keys()) == PROJECT_ISSUE_CODES
     assert set(ALL_TRIGGERS.keys()) == ALL_ISSUE_CODES
+
+
+@pytest.mark.parametrize("code", sorted(PROJECT_ISSUE_CODES))
+def test_project_code_is_reachable(code):
+    """Every registered project-level issue code fires on its minimal trigger input."""
+    ap = PROJECT_TRIGGERS[code]()
+    issues = verify_project(ap)
+    codes = {i.code for i in issues}
+    assert code in codes, f"Expected '{code}' in {codes}; issues={issues}"
 
 
 @pytest.mark.parametrize("code", sorted(TIER2_ISSUE_CODES))
@@ -1752,3 +1814,222 @@ def test_generate_assembly_instructions_clean_project_no_override_banner(monkeyp
     if "pdf" in data["files"]:
         pdf_text = _pdf_stream_text(Path(data["files"]["pdf"]).read_bytes())
         assert "ACKNOWLEDGED DRY-FIT OVERRIDES" not in pdf_text
+
+
+# ─── PR 4a: Evaluator Wiring & AssembledProject (D10, G3, G4) ────────────────
+
+
+def test_evaluate_cabinet_catches_d10_shelf_through_divider():
+    """PR 4a (D10): evaluate_cabinet flags a cabinet-wide shelf intersecting a divider."""
+    from cabineteer.evaluation import Severity, evaluate_cabinet
+
+    cfg = _base_cfg(
+        width=800.0,
+        height=720.0,
+        depth=457.0,
+        openings=[],
+        columns=[
+            ColumnConfig(width_mm=373.0, openings=(to_opening([684, "open"]),)),
+            ColumnConfig(width_mm=373.0, openings=(to_opening([684, "open"]),)),
+        ],
+        fixed_shelf_positions=[300.0],
+    )
+    issues = evaluate_cabinet(cfg)
+    hits = [
+        i for i in issues
+        if i.check == "dry_fit.panel_overlap" and i.severity == Severity.ERROR
+    ]
+    assert hits, f"Expected dry_fit.panel_overlap error for D10, got {issues}"
+    assert any("divider_0" in (i.part_a, i.part_b) for i in hits)
+
+
+def test_evaluate_cabinet_catches_g3_shelf_pin_out_of_bounds():
+    """PR 4a (G3): evaluate_cabinet flags shelf pins extending past a short cabinet."""
+    from cabineteer.evaluation import Severity, evaluate_cabinet
+
+    cfg = _base_cfg(
+        width=600.0,
+        height=400.0,
+        depth=457.0,
+        openings=[(364.0, "open")],
+        adj_shelf_holes=True,
+        shelf_pin_start_z=80.0,
+        shelf_pin_end_z=640.0,  # exceeds 400 mm cabinet height
+    )
+    issues = evaluate_cabinet(cfg)
+    hits = [
+        i for i in issues
+        if i.check == "dry_fit.feature_out_of_bounds" and i.severity == Severity.ERROR
+    ]
+    assert hits, f"Expected dry_fit.feature_out_of_bounds error for G3, got {issues}"
+
+
+def test_evaluate_cabinet_catches_inset_door_hitting_fixed_shelf():
+    """PR 4a: evaluate_cabinet flags an inset door colliding with a y=0 fixed shelf."""
+    from cabineteer.evaluation import Severity, evaluate_cabinet
+
+    cfg = _base_cfg(
+        width=600.0,
+        height=720.0,
+        depth=457.0,
+        openings=[(684.0, "door")],
+        door_hinge="blum_clip_top_blumotion_110_inset",
+        fixed_shelf_positions=[350.0],
+    )
+    issues = evaluate_cabinet(cfg)
+    hits = [
+        i for i in issues
+        if i.check == "dry_fit.panel_overlap" and i.severity == Severity.ERROR
+    ]
+    assert hits, f"Expected dry_fit.panel_overlap for inset door vs y=0 shelf, got {issues}"
+
+
+def test_compile_project_foot_height_inference_and_override():
+    """compile_project resolves foot_height_mm from LegSpec, supports override, and notes caveats."""
+    from cabineteer.project import CabinetProject, ProjectCabinet, WorktopSpec
+
+    ped = _base_cfg(
+        width=381.0,
+        height=389.0,
+        depth=457.0,
+        leg_key="richelieu_176138106",  # 100 mm
+        openings=[(133.0, "drawer"), (110.0, "drawer"), (110.0, "drawer")],
+    )
+    proj = CabinetProject(
+        name="foot_test",
+        cabinets=(ProjectCabinet(name="ped", config=ped),),
+        worktop=WorktopSpec(
+            width_mm=1219.2,
+            depth_mm=475.0,
+            thickness_mm=18.0,
+            surface_height_mm=508.0,
+            x_offset_mm=0.0,
+            y_offset_mm=-18.0,
+            leg_count=2,
+            leg_placement="right_end",
+        ),
+    )
+
+    ap_inferred = compile_project(proj)
+    assert ap_inferred.foot_height_mm == pytest.approx(100.0)
+    assert ap_inferred.caveats, "Expected caveat when foot_height_mm is inferred"
+    assert ap_inferred.worktop_bbox is not None
+    assert ap_inferred.worktop_bbox.z0 == pytest.approx(390.0)
+    assert ap_inferred.worktop_bbox.z1 == pytest.approx(408.0)
+    assert len(ap_inferred.worktop_leg_bboxes) == 2
+    assert all(lb.z0 == pytest.approx(-100.0) and lb.z1 == pytest.approx(390.0)
+               for lb in ap_inferred.worktop_leg_bboxes)
+
+    ap_explicit = compile_project(proj, foot_height_mm=100.0)
+    assert ap_explicit.foot_height_mm == pytest.approx(100.0)
+    assert ap_explicit.caveats == ()
+
+    # Zero legs -> foot_height_mm == 0.0
+    ped_no_legs = _base_cfg(width=381.0, height=389.0, depth=457.0, leg_count=0,
+                            openings=[(133.0, "drawer")])
+    proj_no_legs = CabinetProject(
+        name="no_legs",
+        cabinets=(ProjectCabinet(name="ped", config=ped_no_legs),),
+    )
+    ap_no_legs = compile_project(proj_no_legs)
+    assert ap_no_legs.foot_height_mm == pytest.approx(0.0)
+
+
+def test_verify_project_catches_g4_worktop_and_leg_collisions():
+    """PR 4a (G4): verify_project flags worktop slab and worktop leg collisions."""
+    wt_issues = verify_project(_trigger_worktop_collision())
+    wt_hits = [i for i in wt_issues if i.code == "worktop_collision"]
+    assert wt_hits and all(i.severity == "error" for i in wt_hits)
+    assert all(i.project == "bad_worktop" and i.cabinet == "pedestal" for i in wt_hits)
+
+    leg_issues = verify_project(_trigger_worktop_leg_collision())
+    leg_hits = [i for i in leg_issues if i.code == "worktop_leg_collision"]
+    assert leg_hits and all(i.severity == "error" for i in leg_hits)
+    assert all(i.project == "bad_worktop_leg" and i.cabinet == "pedestal" for i in leg_hits)
+    # Worktop itself clears the pedestal top (z_bot=390 > 389), so no worktop_collision.
+    assert not any(i.code == "worktop_collision" for i in leg_issues)
+
+
+@pytest.mark.skipif(
+    not (Path.home() / ".cabineteer" / "projects" / "kid1-desk.json").exists(),
+    reason="kid1-desk.json not present in ~/.cabineteer/projects",
+)
+def test_verify_project_kid1_desk_clean_with_kneehole_gap():
+    """Real saved kid1-desk passes verify_project with 0 errors when placed with 48\" kneehole gap."""
+    raw = json.loads(
+        (Path.home() / ".cabineteer" / "projects" / "kid1-desk.json").read_text(encoding="utf-8")
+    )
+    proj = project_from_dict(raw)
+    ap = compile_project(proj, gap_mm=1219.2)
+    issues = verify_project(ap)
+    errors = [i for i in issues if i.severity == "error"]
+    assert errors == [], f"Unexpected errors on kid1-desk: {errors}"
+
+
+@pytest.mark.skipif(
+    not (Path.home() / ".cabineteer" / "projects" / "kid2-desk.json").exists(),
+    reason="kid2-desk.json not present in ~/.cabineteer/projects",
+)
+def test_verify_project_kid2_desk_clean():
+    """Real saved kid2-desk passes verify_project with 0 errors."""
+    raw = json.loads(
+        (Path.home() / ".cabineteer" / "projects" / "kid2-desk.json").read_text(encoding="utf-8")
+    )
+    proj = project_from_dict(raw)
+    ap = compile_project(proj)
+    issues = verify_project(ap)
+    errors = [i for i in issues if i.severity == "error"]
+    assert errors == [], f"Unexpected errors on kid2-desk: {errors}"
+
+
+def test_tool_evaluate_project_surfaces_worktop_and_leg_collisions():
+    """_tool_evaluate_project surfaces dry_fit.worktop_collision and dry_fit.worktop_leg_collision."""
+    import cabineteer.server as srv
+
+    bad_payload = {
+        "name": "eval_proj_g4",
+        "cabinets": [
+            {
+                "name": "pedestal",
+                "config": {
+                    "width": 381,
+                    "height": 389,
+                    "depth": 457,
+                    "carcass_joinery": "floating_tenon",
+                    "drawer_joinery": "drawer_lock",
+                    "drawer_slide": "blum_tandem_plus_563h",
+                    "drawer_box_thickness": 12,
+                    "face_top_style": "plain",
+                    "face_bottom_style": "plain",
+                    "leg_key": "richelieu_176138106",
+                    "openings": [[133, "drawer"], [110, "drawer"], [110, "drawer"]],
+                },
+            },
+        ],
+        "worktop": {
+            "width_mm": 1219.2,
+            "depth_mm": 475.0,
+            "thickness_mm": 18.0,
+            "surface_height_mm": 450.0,  # z_bot=332 inside 389 pedestal -> worktop_collision
+            "x_offset_mm": 0.0,
+            "y_offset_mm": -18.0,
+            "leg_count": 4,              # left legs inside pedestal -> worktop_leg_collision
+            "leg_placement": "corners",
+        },
+    }
+    res = _run_coro(srv._tool_evaluate_project({"project": bad_payload}))
+    data = json.loads(res[0].text)
+    assert data["summary"]["pass"] is False
+    checks = {i["check"] for i in data["project_issues"]}
+    assert "dry_fit.worktop_collision" in checks
+    assert "dry_fit.worktop_leg_collision" in checks
+
+    # Fix slab height and move legs to right_end -> passes cleanly!
+    good_payload = json.loads(json.dumps(bad_payload))
+    good_payload["worktop"]["surface_height_mm"] = 508.0
+    good_payload["worktop"]["leg_count"] = 2
+    good_payload["worktop"]["leg_placement"] = "right_end"
+    res_ok = _run_coro(srv._tool_evaluate_project({"project": good_payload}))
+    data_ok = json.loads(res_ok[0].text)
+    assert data_ok["summary"]["pass"] is True
+    assert not any(i["check"].startswith("dry_fit.") for i in data_ok["project_issues"])

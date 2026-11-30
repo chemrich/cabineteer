@@ -113,6 +113,20 @@ def _min_opening_height(cfg: CabinetConfig, op) -> float:
     evaluation (e.g. Salice min 79 → snap 76).  Non-drawer slots
     (door/shelf/open) return 0 — no lower bound imposed by this fixer.
     """
+    if op.opening_type in ("door", "door_pair"):
+        # Respect the hinge's minimum door height (top + bottom inset + cup
+        # diameter) so rebalancing never crushes a door so short that its
+        # hinge cups collide or its mounting-plate pilots break out of the
+        # cabinet side.
+        from .hardware import get_hinge
+        hinge_key = op.hinge_key or cfg.door_hinge
+        try:
+            hinge = get_hinge(hinge_key)
+        except KeyError:
+            return 0.0
+        return float(
+            hinge.hinge_inset_bottom + hinge.hinge_inset_top + hinge.cup_diameter
+        )
     if op.opening_type != "drawer":
         return 0.0
     probe = DrawerConfig(

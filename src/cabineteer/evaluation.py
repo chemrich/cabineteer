@@ -2618,6 +2618,45 @@ def check_column_widths(cab_cfg: CabinetConfig) -> list[Issue]:
     return issues
 
 
+# ─── Unified 3D IR Virtual Dry-Fit (no CadQuery needed) ─────────────────────
+
+
+def check_assembled_dry_fit(cab_cfg: CabinetConfig) -> list[Issue]:
+    """Run the unified 3D IR virtual dry-fit (Tier 1 + Tier 2) on ``cab_cfg``.
+
+    Compiles ``cab_cfg`` into an ``AssembledCabinet`` via
+    ``model.compile_cabinet`` and runs ``model.verify_assembly``, translating
+    each ``DryFitIssue`` into an ``Issue`` with ``check=f"dry_fit.{d.code}"``.
+    """
+    from .model import compile_cabinet, verify_assembly
+
+    try:
+        assembled = compile_cabinet(cab_cfg)
+    except (KeyError, ValueError):
+        # Unknown hardware keys or invalid style tokens are already reported
+        # by the dedicated parametric checks in evaluate_cabinet.
+        return []
+
+    dry_issues = verify_assembly(assembled)
+    issues: list[Issue] = []
+    for d in dry_issues:
+        sev = Severity.ERROR if d.severity == "error" else Severity.WARNING
+        part_a = d.panel_ids[0] if len(d.panel_ids) >= 1 else ""
+        part_b = d.panel_ids[1] if len(d.panel_ids) >= 2 else (
+            d.feature_ids[0] if d.feature_ids else ""
+        )
+        issues.append(Issue(
+            check=f"dry_fit.{d.code}",
+            severity=sev,
+            message=d.message,
+            part_a=part_a,
+            part_b=part_b,
+            value=d.measured,
+            limit=d.limit,
+        ))
+    return issues
+
+
 # ─── Full Evaluation Runner ──────────────────────────────────────────────────
 
 
@@ -2766,6 +2805,7 @@ def evaluate_cabinet(
                 check_door_pull(dcfg_door, where=f"door[{_bay}][{_slot}]"))
 
     all_issues.extend(check_pull_screw_reach(cab_cfg))
+    all_issues.extend(check_assembled_dry_fit(cab_cfg))
 
     # ── Drawer hardware + joinery checks (geometry-dependent) ────────────
     if drawer_assemblies:

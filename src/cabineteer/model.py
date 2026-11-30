@@ -44,6 +44,7 @@ from .hardware import (
     OverlayType,
     drawer_front_screw_plan,
     get_hinge,
+    get_leg,
     get_pull,
     get_slide,
 )
@@ -135,8 +136,17 @@ TIER2_ISSUE_CODES: frozenset[str] = frozenset({
     "feature_collision",
 })
 
-#: Complete registry of all Tier 1 + Tier 2 DryFitIssue codes.
-ALL_ISSUE_CODES: frozenset[str] = TIER1_ISSUE_CODES | TIER2_ISSUE_CODES
+#: Registry of all project-level DryFitIssue codes. Every code here must have
+#: an explicit triggering test in ``tests/test_assembled_model.py``.
+PROJECT_ISSUE_CODES: frozenset[str] = frozenset({
+    "worktop_collision",
+    "worktop_leg_collision",
+})
+
+#: Complete registry of all Tier 1 + Tier 2 + project DryFitIssue codes.
+ALL_ISSUE_CODES: frozenset[str] = (
+    TIER1_ISSUE_CODES | TIER2_ISSUE_CODES | PROJECT_ISSUE_CODES
+)
 
 
 # ─── Core immutable dataclasses ───────────────────────────────────────────────
@@ -337,13 +347,15 @@ class AssembledCabinet:
 
 @dataclass(frozen=True)
 class AssembledProject:
-    """Multi-cabinet run with optional floor-referenced worktop (PR 4a)."""
+    """Multi-cabinet run with optional floor-referenced worktop."""
 
     name: str
     cabinets: tuple[tuple[str, float, AssembledCabinet], ...]
     worktop_bbox: Optional[AABB] = None
+    worktop_leg_bboxes: tuple[AABB, ...] = ()
     foot_height_mm: float = 0.0
     gap_mm: float = 0.0
+    caveats: tuple[str, ...] = ()
 
 
 # ─── Config snapshot helper ───────────────────────────────────────────────────
@@ -2633,3 +2645,202 @@ def _verify_tier2_features(
                 limit=float(tenon_len),
                 unsourced=not (fa.sourced and fb.sourced),
             ))
+
+
+# ─── Project Compiler & Verifier (AssembledProject) ──────────────────────────
+
+
+def _shift_aabb_x(bb: AABB, dx: float) -> AABB:
+    """Return a copy of ``bb`` translated by ``+dx`` along the X axis."""
+    if dx == 0.0:
+        return bb
+    return AABB(bb.x0 + dx, bb.y0, bb.z0, bb.x1 + dx, bb.y1, bb.z1)
+
+
+def compile_project(
+    proj: Any,
+    *,
+    gap_mm: float = 0.0,
+    foot_height_mm: Optional[float] = None,
+) -> AssembledProject:
+    """Compile a ``CabinetProject`` (duck-typed) into an ``AssembledProject``.
+
+    Places each resolved cabinet along ``+X`` separated by ``gap_mm``, resolves
+    floor-referenced ``worktop`` coordinates into the cabinet Z frame (carcass
+    underside = ``z = 0``, floor = ``z = -foot_height_mm``), and builds bounding
+    envelopes for the worktop slab and any support legs.
+
+    This function deliberately accepts ``proj`` by duck typing (``proj.name``,
+    ``proj.resolved()``, ``proj.worktop``) so ``model.py`` stays strictly above
+    ``project.py`` in the dependency DAG.
+    """
+    resolved = list(proj.resolved())
+    gap = float(gap_mm)
+    caveats: list[str] = []
+
+    placed: list[tuple[str, float, AssembledCabinet]] = []
+    x_off = 0.0
+    for cname, cfg in resolved:
+        asm = compile_cabinet(cfg)
+        placed.append((cname, x_off, asm))
+        x_off += float(cfg.width) + gap
+
+    # Resolve foot height (carcass underside Z=0 -> floor Z=-foot_height_mm).
+    if foot_height_mm is not None:
+        resolved_foot_h = float(foot_height_mm)
+    else:
+        resolved_foot_h = 0.0
+        if resolved:
+            cfg0 = resolved[0][1]
+            leg_key = getattr(cfg0, "leg_key", None)
+            leg_count = getattr(cfg0, "leg_count", 4)
+            if leg_key and leg_count > 0:
+                try:
+                    resolved_foot_h = float(get_leg(leg_key).height_mm)
+                    caveats.append(
+                        f"foot_height_mm inferred from leg_key={leg_key!r} "
+                        f"({resolved_foot_h:g} mm)."
+                    )
+                except KeyError:
+                    caveats.append(
+                        f"foot_height_mm could not be resolved from unknown "
+                        f"leg_key={leg_key!r}; assumed 0.0 mm."
+                    )
+            else:
+                caveats.append(
+                    "foot_height_mm not specified and no legs configured; "
+                    "assumed 0.0 mm."
+                )
+        else:
+            caveats.append(
+                "foot_height_mm not specified on empty project; assumed 0.0 mm."
+            )
+
+    worktop = getattr(proj, "worktop", None)
+    worktop_bbox: Optional[AABB] = None
+    worktop_leg_bboxes: tuple[AABB, ...] = ()
+
+    if worktop is not None:
+        z_top = float(worktop.surface_height_mm) - resolved_foot_h
+        z_bot = z_top - float(worktop.thickness_mm)
+        wx0 = float(worktop.x_offset_mm)
+        wy0 = float(worktop.y_offset_mm)
+        worktop_bbox = AABB(
+            wx0,
+            wy0,
+            z_bot,
+            wx0 + float(worktop.width_mm),
+            wy0 + float(worktop.depth_mm),
+            z_top,
+        )
+        leg_pts = worktop.leg_points()
+        if leg_pts:
+            r = float(worktop.leg_diameter_mm) / 2.0
+            leg_z0 = -resolved_foot_h
+            leg_z1 = z_bot
+            worktop_leg_bboxes = tuple(
+                AABB(
+                    float(lx) - r,
+                    float(ly) - r,
+                    leg_z0,
+                    float(lx) + r,
+                    float(ly) + r,
+                    leg_z1,
+                )
+                for lx, ly in leg_pts
+            )
+
+    return AssembledProject(
+        name=str(proj.name),
+        cabinets=tuple(placed),
+        worktop_bbox=worktop_bbox,
+        worktop_leg_bboxes=worktop_leg_bboxes,
+        foot_height_mm=resolved_foot_h,
+        gap_mm=gap,
+        caveats=tuple(caveats),
+    )
+
+
+_WORKTOP_CHECK_ROLES: frozenset[str] = frozenset({
+    "carcass",
+    "back",
+    "face",
+    "door",
+    "cap",
+})
+
+
+def verify_project(assembled_proj: AssembledProject) -> list[DryFitIssue]:
+    """Run virtual dry-fit across every cabinet and any project worktop/legs.
+
+    Checks:
+      1. ``verify_assembly`` on every placed cabinet (tagging ``project`` and
+         ``cabinet`` on each returned issue).
+      2. ``worktop_collision``: ``worktop_bbox`` vs every placed cabinet's
+         carcass and face/door/cap panels (per-axis linear penetration
+         ``> DEFAULT_TOL_MM``).
+      3. ``worktop_leg_collision``: each entry in ``worktop_leg_bboxes`` vs
+         every placed cabinet's carcass panels (per-axis linear penetration
+         ``> DEFAULT_TOL_MM``).
+    """
+    issues: list[DryFitIssue] = []
+
+    for cname, _x_off, asm in assembled_proj.cabinets:
+        for issue in verify_assembly(asm):
+            issues.append(dataclasses.replace(
+                issue,
+                project=assembled_proj.name,
+                cabinet=cname,
+            ))
+
+    wt_bb = assembled_proj.worktop_bbox
+    if wt_bb is not None:
+        for cname, x_off, asm in assembled_proj.cabinets:
+            for p in asm.panels:
+                if p.role not in _WORKTOP_CHECK_ROLES:
+                    continue
+                p_bb = _shift_aabb_x(p.bbox, x_off)
+                dx, dy, dz = wt_bb.overlap_extents(p_bb)
+                pen = min(dx, dy, dz)
+                if pen > DEFAULT_TOL_MM:
+                    issues.append(DryFitIssue(
+                        severity="error",
+                        code="worktop_collision",
+                        message=(
+                            f"Worktop slab collides with cabinet '{cname}' "
+                            f"panel '{p.id}' by {dx:.2f}×{dy:.2f}×{dz:.2f} mm."
+                        ),
+                        project=assembled_proj.name,
+                        cabinet=cname,
+                        panel_ids=("worktop", f"{cname}:{p.id}"),
+                        measured=pen,
+                        limit=DEFAULT_TOL_MM,
+                    ))
+
+    if assembled_proj.worktop_leg_bboxes:
+        for li, leg_bb in enumerate(assembled_proj.worktop_leg_bboxes):
+            leg_id = f"worktop_leg_{li}"
+            for cname, x_off, asm in assembled_proj.cabinets:
+                for p in asm.panels:
+                    if p.role != "carcass":
+                        continue
+                    p_bb = _shift_aabb_x(p.bbox, x_off)
+                    dx, dy, dz = leg_bb.overlap_extents(p_bb)
+                    pen = min(dx, dy, dz)
+                    if pen > DEFAULT_TOL_MM:
+                        issues.append(DryFitIssue(
+                            severity="error",
+                            code="worktop_leg_collision",
+                            message=(
+                                f"Worktop leg '{leg_id}' collides with "
+                                f"cabinet '{cname}' carcass panel '{p.id}' by "
+                                f"{dx:.2f}×{dy:.2f}×{dz:.2f} mm."
+                            ),
+                            project=assembled_proj.name,
+                            cabinet=cname,
+                            panel_ids=(leg_id, f"{cname}:{p.id}"),
+                            measured=pen,
+                            limit=DEFAULT_TOL_MM,
+                        ))
+
+    return issues
