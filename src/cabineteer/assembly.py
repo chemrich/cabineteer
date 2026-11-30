@@ -24,7 +24,10 @@ Conventions
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .model import AssembledCabinet
 
 from .joinery import (
     DominoSize,
@@ -303,12 +306,17 @@ def _back_capture_tag(geo) -> str:
     return f"rabbet {geo.cut_run:g}×{geo.cut_depth:g}"
 
 
-def _build_carcass_diagrams(cab_cfg, id_map: Optional[dict],
-                            cabinet_name: str) -> tuple:
+def _build_carcass_diagrams(
+    cab_cfg,
+    id_map: Optional[dict],
+    cabinet_name: str,
+    assembled: Optional["AssembledCabinet"] = None,
+) -> tuple:
     """Build pure-Python 3D→2D Agrawala step diagrams."""
     from .assembly_diagrams import build_carcass_step_diagrams
     return tuple(build_carcass_step_diagrams(
-        cab_cfg, id_map=id_map, cabinet_name=cabinet_name))
+        cab_cfg, id_map=id_map, cabinet_name=cabinet_name,
+        assembled=assembled))
 
 
 def _and_list(items: list[str]) -> str:
@@ -334,12 +342,17 @@ def build_assembly_plan(
     cabinet_name: str = "Cabinet",
     copies: int = 1,
     id_map: Optional[dict] = None,
+    assembled: Optional["AssembledCabinet"] = None,
 ) -> AssemblyPlan:
     """Build the carcass assembly plan for one cabinet design.
 
     ``id_map`` optionally maps cutlist panel names ("side", "bottom",
     "column_divider", "shelf_1", …) to part IDs ("A-S1") so the doc and the
     cutlist agree on labels.
+
+    ``assembled`` optionally supplies a pre-compiled :class:`AssembledCabinet`
+    so callers that already ran ``compile_cabinet`` (e.g. the dry-fit print
+    gate) avoid compiling twice.
     """
     from .cabinet import CarcassJoinery
 
@@ -350,13 +363,40 @@ def build_assembly_plan(
             f"only; this cabinet uses {getattr(joinery, 'value', joinery)!r}."
         )
 
-    side_t = float(getattr(cab_cfg, "side_thickness", 18.0))
-    size_key = carcass_domino_size_for_thickness(side_t)
-    size = get_domino_size(size_key)
-    spec = DominoSpec(size_key=size_key, max_spacing=150.0)
+    if assembled is None:
+        from .model import compile_cabinet
+        assembled = compile_cabinet(cab_cfg)
 
+    side_panel = assembled.panel_by_id("side_L")
+    side_t = (
+        float(side_panel.finished_dims[2])
+        if side_panel is not None
+        else float(getattr(cab_cfg, "side_thickness", 18.0))
+    )
     span = float(cab_cfg.interior_depth)
-    positions = tuple(round(p, 1) for p in spec.positions_for_span(span))
+
+    # Project Domino mortise size and front-to-back positions from Tier 2
+    # domino_mortise features when present (butt joints); fall back to
+    # DominoSpec only when no axis-aligned butt mortises exist (e.g. an
+    # all-miter box with no dividers, shelves, or door floors).
+    domino_features = [
+        f for f in assembled.features if f.kind == "domino_mortise"
+    ]
+    if domino_features:
+        size_key = str(
+            domino_features[0].get_meta(
+                "domino_size", carcass_domino_size_for_thickness(side_t)
+            )
+        )
+        positions = tuple(sorted({
+            round((f.bbox.y0 + f.bbox.y1) / 2.0, 1)
+            for f in domino_features
+        }))
+    else:
+        size_key = carcass_domino_size_for_thickness(side_t)
+        spec = DominoSpec(size_key=size_key, max_spacing=150.0)
+        positions = tuple(round(p, 1) for p in spec.positions_for_span(span))
+    size = get_domino_size(size_key)
     per_joint = len(positions)
 
     corner_style = getattr(cab_cfg, "carcass_corner_style", "butt")
@@ -432,21 +472,39 @@ def build_assembly_plan(
     # ── Panel mortise maps ────────────────────────────────────────────────
     panels: list[PanelMortiseMap] = []
     depth = float(cab_cfg.depth)
-    # Panel outlines come from cabinet.carcass_panel_dims — the same source
-    # the cutlist and the 3D read — so a map can no longer draw a panel the
-    # paper does not cut. It used to hardcode ``depth − back_thickness``
-    # under a comment calling that "the cutlist convention", which it stopped
-    # being when back_capture landed: a rabbet or a dado runs the top AND the
-    # bottom full depth, and the map drew them 6 mm short on 6 of the 12
-    # cabinets in the saved projects. Mortise positions still span
-    # interior_depth from the front edge, safely inside the panel.
-    from .cabinet import (back_capture_geometry, carcass_panel_dims,
-                          divider_cut_length)
-    _dims = carcass_panel_dims(cab_cfg)
-    _by_kind: dict[str, list] = {}
-    for _p in _dims:
-        _by_kind.setdefault(_p.kind, []).append(_p)
+    # Panel outlines come from AssembledCabinet.panels (finished_dims) — the
+    # same single-source IR the cutlist and dry-fit verifier read — so a map
+    # can never draw a panel the paper does not cut. Mortise positions still
+    # span interior_depth from the front edge, safely inside the panel.
+    from .cabinet import back_capture_geometry
     geo = back_capture_geometry(cab_cfg)
+    _side = assembled.panel_by_id("side_L")
+    assert _side is not None, "AssembledCabinet missing side_L"
+    _div_panel = assembled.panel_by_id("divider_0")
+    _global_shelf_panels = [
+        p for p in assembled.panels
+        if p.role == "carcass"
+        and p.axis_map == ("x", "y", "z")
+        and p.id not in ("bottom", "top")
+        and not p.id.startswith("floor_")
+        and p.bay is None
+    ]
+    _col_shelf_panels: dict[int, list] = {}
+    for p in assembled.panels:
+        if (
+            p.role == "carcass"
+            and p.axis_map == ("x", "y", "z")
+            and p.id not in ("bottom", "top")
+            and not p.id.startswith("floor_")
+            and p.bay is not None
+        ):
+            _col_shelf_panels.setdefault(p.bay, []).append(p)
+    _floor_panels_by_bay: dict[int, list] = {}
+    for p in assembled.panels:
+        if p.role == "carcass" and p.id.startswith("floor_"):
+            _floor_panels_by_bay.setdefault(
+                p.bay if p.bay is not None else 0, []
+            ).append(p)
     # Interior panels (dividers, fixed shelves) stop at the back's front
     # face whatever the capture; only the perimeter members hold the back.
     interior_panel_depth = float(cab_cfg.interior_depth)
@@ -572,11 +630,10 @@ def build_assembly_plan(
                         layout_line=round(fz, 2), batten_offset=b_off,
                         batten_side="below", face_side="inner face"))
 
-    _side = _by_kind["side"][0]
     panels.append(PanelMortiseMap(
         panel="side (make 2, mirror-image)", part_id=pid("side"),
-        draw_width=_side.width, draw_height=_side.length,
-        canonical="side",
+        draw_width=_side.finished_dims[1], draw_height=_side.finished_dims[0],
+        canonical=_side.canonical,
         width_label="depth — front edge at left",
         height_label="height" + (" (long-point)" if miter else ""),
         rows=tuple(side_rows),
@@ -629,8 +686,9 @@ def build_assembly_plan(
         end_txt = ("45° miter faces both ends"
                    if miter else "Edge mortises in both ends (ride the "
                    "fence/plate on the OUTSIDE face)")
-        _tb = _by_kind[pname][0]
-        panel_draw_depth = _tb.width
+        _tb = assembled.panel_by_id(pname)
+        assert _tb is not None, f"AssembledCabinet missing {pname}"
+        panel_draw_depth = _tb.finished_dims[1]
         if pname == "top" and caps_back:
             cap_txt = (" Full-depth panel — rear edge flush with the sides; "
                        "it caps the back.")
@@ -642,8 +700,8 @@ def build_assembly_plan(
             cap_txt = ""
         panels.append(PanelMortiseMap(
             panel=pname, part_id=pid(canonical),
-            draw_width=_tb.length, draw_height=panel_draw_depth,
-            canonical=canonical,
+            draw_width=_tb.finished_dims[0], draw_height=panel_draw_depth,
+            canonical=_tb.canonical,
             width_label=("length (= exterior width, long-point)" if miter
                          else "length (= interior width)"),
             height_label="depth — front edge at bottom",
@@ -705,13 +763,13 @@ def build_assembly_plan(
                          f"{', '.join(str(d) for d in ds)} (make {len(ds)})")
             else:
                 label = f"column divider {ds[0]}"
-            _div_panel = (_by_kind.get("divider") or [_by_kind["side"][0]])[0]
+            _div_src = _div_panel or _side
             panels.append(PanelMortiseMap(
                 panel=label,
                 part_id=pid("column_divider"),
-                draw_width=interior_panel_depth,
-                draw_height=divider_cut_length(cab_cfg),
-                canonical="column_divider",
+                draw_width=_div_src.finished_dims[1],
+                draw_height=_div_src.finished_dims[0],
+                canonical=_div_src.canonical if _div_panel is not None else "column_divider",
                 width_label="depth — front edge at left",
                 height_label="height (fits between bottom and top)",
                 rows=rows_key,
@@ -722,7 +780,7 @@ def build_assembly_plan(
                       if has_faces else
                       "Both faces show; mortise the two ENDS only — ride "
                       "the fence/plate on the LEFT face (mark it).")
-                     + _band_note(_div_panel),
+                     + _band_note(_div_src),
                 front_edge="left",
                 ref_face="LEFT FACE",
                 back_capture_tag="",
@@ -731,28 +789,52 @@ def build_assembly_plan(
 
     shelf_like = []
     if global_shelves:
-        shelf_like.append(("fixed shelf", len(global_shelves), interior_w))
+        _gp = _global_shelf_panels[0] if _global_shelf_panels else None
+        shelf_like.append((
+            "fixed shelf",
+            len(global_shelves),
+            _gp.finished_dims[0] if _gp is not None else interior_w,
+            _gp.finished_dims[1] if _gp is not None else interior_panel_depth,
+            _gp or _side,
+        ))
     for ci, col in enumerate(cols):
         ns = len(getattr(col, "fixed_shelf_positions", ()) or ())
         if ns:
-            shelf_like.append(
-                (f"col {ci + 1} fixed shelf", ns, float(cols[ci].width_mm)))
+            _cp_list = _col_shelf_panels.get(ci) or []
+            _cp = _cp_list[0] if _cp_list else None
+            shelf_like.append((
+                f"col {ci + 1} fixed shelf",
+                ns,
+                _cp.finished_dims[0] if _cp is not None else float(cols[ci].width_mm),
+                _cp.finished_dims[1] if _cp is not None else interior_panel_depth,
+                _cp or _side,
+            ))
+    # A door floor is drawn like a shelf — same panel, same two edge
+    # mortises — but it gets its own map so the part it names on the
+    # drawing is the part on the cutlist, not a shelf the cabinet has not
+    # got. Grouped by label so two columns' identical floors collapse.
     _floor_widths: dict[str, list[float]] = {}
     for _lbl, _z in floor_labels:
         _floor_widths.setdefault(_lbl, []).append(_z)
     for ci, bay in enumerate(_bays(cab_cfg, None)):
         lbl = "door floor" if n_cols <= 1 else f"col {ci + 1} door floor"
         if lbl in _floor_widths:
-            shelf_like.append((lbl, len(_floor_widths[lbl]),
-                               float(bay.interior_width)))
-    for label, count, length in shelf_like:
-        _shelf_panel = (_by_kind.get("shelf") or [_by_kind["side"][0]])[0]
+            _fp_list = _floor_panels_by_bay.get(ci) or []
+            _fp = _fp_list[0] if _fp_list else None
+            shelf_like.append((
+                lbl,
+                len(_floor_widths[lbl]),
+                _fp.finished_dims[0] if _fp is not None else float(bay.interior_width),
+                _fp.finished_dims[1] if _fp is not None else interior_panel_depth,
+                _fp or _side,
+            ))
+    for label, count, length, draw_depth, _shelf_panel in shelf_like:
         panels.append(PanelMortiseMap(
             panel=f"{label} (make {count})" if count > 1 else label,
             part_id=(pid(f"floor@{round(length, 1)}") or pid("floor")
                      if "door floor" in label else
                      pid(f"shelf_1@{round(length, 1)}") or pid("shelf_1")),
-            draw_width=length, draw_height=interior_panel_depth,
+            draw_width=length, draw_height=draw_depth,
             canonical="floor" if "door floor" in label else "shelf",
             width_label="length",
             height_label="depth — front edge at bottom",
@@ -801,9 +883,11 @@ def build_assembly_plan(
     plan.face_mortised_thicknesses = tuple(
         _face_mortised_thicknesses(plan, cab_cfg))
     plan.step_diagrams = _build_carcass_diagrams(
-        cab_cfg, id_map=id_map, cabinet_name=cabinet_name)
+        cab_cfg, id_map=id_map, cabinet_name=cabinet_name,
+        assembled=assembled)
     plan.steps = _build_steps(plan, cab_cfg)
-    plan.drawer_boxes = build_drawer_box_plans(cab_cfg, id_map)
+    plan.drawer_boxes = build_drawer_box_plans(
+        cab_cfg, id_map, assembled=assembled)
     plan.box_steps = _build_box_steps(plan.drawer_boxes, cab_cfg)
     return plan
 
@@ -928,11 +1012,17 @@ def _back_capture_step(geo) -> AssemblyStep:
     )
 
 
-def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
+def build_drawer_box_plans(
+    cab_cfg,
+    id_map=None,
+    assembled: Optional["AssembledCabinet"] = None,
+) -> list[DrawerBoxPlan]:
     """Resolve every drawer box in a carcass, bottom-up per column.
 
     Boxes come from ``drawer.box_config_for_opening`` — the cutlist's own
-    resolver — so a box described here is the box on the parts list.
+    resolver — so a box described here is the box on the parts list. When
+    ``assembled`` is provided, panel dimensions and ``blum_rear_notch``
+    presence are cross-checked against the compiled ``AssembledCabinet`` IR.
     """
     from .drawer import box_config_for_opening
 
@@ -950,6 +1040,19 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
             or id_map.get(name, "")
         )
 
+    # Index IR drawer-box panels and Blum rear-notch features when available.
+    ir_box_panels: dict[tuple[int, int, str], object] = {}
+    ir_notched_backs: set[str] = set()
+    if assembled is not None:
+        for p in assembled.panels:
+            if p.role == "drawer_box" and p.bay is not None and p.slot is not None:
+                ir_box_panels.setdefault((p.bay, p.slot, p.canonical), p)
+        for feat in assembled.features:
+            if feat.kind == "blum_rear_notch":
+                ir_notched_backs.add(feat.host_panel_id)
+
+    # A single-column cabinet carries its stack on the config itself; a
+    # multi-column one carries one stack per column.
     if cab_cfg.columns:
         columns = [(i + 1, col.width_mm, list(col.openings))
                    for i, col in enumerate(cab_cfg.columns)]
@@ -957,19 +1060,48 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
         columns = [(1, interior_width, list(cab_cfg.openings or []))]
 
     plans: list[DrawerBoxPlan] = []
-    for col_no, col_width, openings in columns:
+    for bay_idx, (col_no, col_width, openings) in enumerate(columns):
         drawer_no = 0
-        for op in openings:
+        for slot_idx, op in enumerate(openings):
             if op.opening_type != "drawer":
                 continue
             drawer_no += 1
             d = box_config_for_opening(
                 cab_cfg, col_width, op.height_mm, interior_depth, op)
-            s_len = round(d.side_panel_length, 1)
-            s_ht = round(d.box_height, 1)
-            fb_len = round(d.front_back_panel_length, 1)
-            b_len = round(d.bottom_panel_width, 1)
-            b_wid = round(d.bottom_panel_depth, 1)
+            ir_side = ir_box_panels.get((bay_idx, slot_idx, "drawer_box_side"))
+            ir_back = ir_box_panels.get((bay_idx, slot_idx, "drawer_box_back"))
+            ir_bot = ir_box_panels.get((bay_idx, slot_idx, "drawer_box_bottom"))
+            s_len = round(
+                ir_side.finished_dims[0] if ir_side is not None
+                else d.side_panel_length, 1
+            )
+            s_ht = round(
+                ir_side.finished_dims[1] if ir_side is not None
+                else d.box_height, 1
+            )
+            fb_len = round(
+                ir_back.finished_dims[0] if ir_back is not None
+                else d.front_back_panel_length, 1
+            )
+            fb_ht = round(
+                ir_back.finished_dims[1] if ir_back is not None
+                else d.box_height, 1
+            )
+            b_len = round(
+                ir_bot.finished_dims[0] if ir_bot is not None
+                else d.bottom_panel_width, 1
+            )
+            b_wid = round(
+                ir_bot.finished_dims[1] if ir_bot is not None
+                else d.bottom_panel_depth, 1
+            )
+            back_machining = d.slide.back_machining
+            if (
+                assembled is not None
+                and ir_back is not None
+                and ir_back.id not in ir_notched_backs
+            ):
+                back_machining = None
             plans.append(DrawerBoxPlan(
                 label=(f"column {col_no}, drawer {drawer_no} from the bottom"
                        if len(columns) > 1 else
@@ -979,7 +1111,7 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
                 side_length=s_len,
                 side_height=s_ht,
                 front_back_length=fb_len,
-                front_back_height=s_ht,
+                front_back_height=fb_ht,
                 stock_thickness=d.side_thickness,
                 bottom_length=b_len,
                 bottom_width=b_wid,
@@ -994,7 +1126,7 @@ def build_drawer_box_plans(cab_cfg, id_map=None) -> list[DrawerBoxPlan]:
                 box_depth=round(d.box_depth, 1),
                 box_inside_width=round(d.box_inside_width, 1),
                 clearance_reference=d.slide.clearance_reference.value,
-                back_machining=d.slide.back_machining,
+                back_machining=back_machining,
                 slide_key=d.slide_key,
                 slide_length=round(d.box_depth, 1),
                 opening_width=round(col_width, 1),
@@ -3326,6 +3458,7 @@ def generate_assembly_html(
     plans: list[AssemblyPlan],
     project_name: str = "Cabinet",
     section: str = "all",
+    dry_fit_overrides: Optional[list[str]] = None,
 ) -> str:
     """Visual-first, project-deduplicated bench assembly HTML.
 
@@ -3399,6 +3532,9 @@ def generate_assembly_html(
     .reg-card{border:1px solid #d5dbe1;border-radius:6px;padding:6px 10px;background:#fff}
     .reg-card h4{margin:0 0 4px;font-size:13px}
     .joint-strip{font-size:12px;margin:4px 0 12px}
+    .override-banner{background:#fff3cd;border:2px solid #c0392b;color:#7b1d1d;
+                     padding:8px 12px;margin:10px 0 14px;border-radius:6px;
+                     font-size:13px}
     a{color:#2471a3}
     @media print{.page-break{page-break-before:always}}
     """
@@ -3427,6 +3563,13 @@ def generate_assembly_html(
         f"<h1>{title_prefix} — {escape(project_name)}</h1>",
         subtitle_html,
     ]
+    if dry_fit_overrides:
+        codes_str = ", ".join(str(c) for c in dry_fit_overrides)
+        out.append(
+            "<div class='override-banner'>"
+            f"<strong>ACKNOWLEDGED DRY-FIT OVERRIDES:</strong> "
+            f"{escape(codes_str)}</div>"
+        )
 
     # ── PART I — CARCASS ──────────────────────────────────────────────────
     if sec in ("all", "carcass") and plans:
@@ -3899,6 +4042,7 @@ def generate_assembly_pdf(
     project_name: str = "Cabinet",
     paper: str = "letter",
     section: str = "all",
+    dry_fit_overrides: Optional[list[str]] = None,
 ) -> bytes:
     """Visual-first, project-deduplicated portrait PDF — US Letter default,
     ``paper="a4"`` for A4, ``section`` in ``("all", "carcass", "drawers")``."""
@@ -3919,8 +4063,8 @@ def generate_assembly_pdf(
 
     from .cutlist import (
         _getSampleStyleSheet, _HexColor, _KeepTogether, _PageBreak,
-        _Paragraph, _ParagraphStyle, _paper_size, _rl_mm,
-        _SimpleDocTemplate, _Spacer, _Table, _TableStyle, _Flowable,
+        _Paragraph, _ParagraphStyle, _paper_size, _pdf_dry_fit_override_banner,
+        _rl_mm, _SimpleDocTemplate, _Spacer, _Table, _TableStyle, _Flowable,
     )
 
     def pe(text: str) -> str:
@@ -4474,6 +4618,9 @@ def generate_assembly_pdf(
     )
     story.append(_Paragraph(pe(pdf_sub), norm))
     story.append(_Spacer(1, 2 * _rl_mm))
+    if dry_fit_overrides:
+        story.append(_pdf_dry_fit_override_banner(dry_fit_overrides, CW))
+        story.append(_Spacer(1, 2 * _rl_mm))
 
     # ── PART I — CARCASS ──────────────────────────────────────────────────
     if sec in ("all", "carcass") and plans:

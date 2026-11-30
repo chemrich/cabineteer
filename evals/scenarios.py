@@ -9517,7 +9517,8 @@ SCENARIOS.append(Scenario(
             args={"name": "eval_asm_v2", "overwrite": True,
                   "shared": {"carcass_corner_style": "miter",
                              "edge_band_mode": "hardwood",
-                             "edge_band_thickness_mm": 6.4},
+                             "edge_band_thickness_mm": 6.4,
+                             "door_hinge": "blum_clip_top_blumotion_110_half"},
                   "cabinets": [
                       {"name": "a", "config": {
                           "width": 1219.2, "height": 663.6, "depth": 457,
