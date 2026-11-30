@@ -2033,3 +2033,250 @@ def test_tool_evaluate_project_surfaces_worktop_and_leg_collisions():
     data_ok = json.loads(res_ok[0].text)
     assert data_ok["summary"]["pass"] is True
     assert not any(i["check"].startswith("dry_fit.") for i in data_ok["project_issues"])
+
+
+# ─── PR 4b: CadQuery 3D builder projection from AssembledCabinet.panels ──────
+
+
+def test_acyclic_dag_cabinet_lazy_model_import_and_pure_model():
+    """cabinet.py only imports model lazily; model.py never imports cadquery."""
+    import ast
+
+    src_dir = Path(__file__).resolve().parent.parent / "src" / "cabineteer"
+
+    cab_tree = ast.parse((src_dir / "cabinet.py").read_text(encoding="utf-8"))
+    for node in cab_tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "cabineteer.model" and not alias.name.endswith(".model")
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "model" and node.module != "cabineteer.model"
+
+    mod_tree = ast.parse((src_dir / "model.py").read_text(encoding="utf-8"))
+    for node in ast.walk(mod_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "cadquery" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module and "cadquery" in node.module)
+
+
+def _walk_cq_world_bboxes(assy, cq_mod):
+    """Return ``{full_path: (xmin, ymin, zmin, xmax, ymax, zmax)}`` for every solid."""
+    out: dict[str, tuple[float, float, float, float, float, float]] = {}
+
+    def _walk(node, loc, prefix):
+        for child in node.children:
+            cloc = child.loc if child.loc is not None else cq_mod.Location()
+            world = (loc * cloc) if loc is not None else cloc
+            path = f"{prefix}/{child.name}" if prefix else child.name
+            if child.obj is not None:
+                dx, dy, dz = world.toTuple()[0]
+                bb = None
+                for solid in child.obj.solids().vals():
+                    b = solid.BoundingBox()
+                    cur = (b.xmin + dx, b.ymin + dy, b.zmin + dz,
+                           b.xmax + dx, b.ymax + dy, b.zmax + dz)
+                    if bb is None:
+                        bb = cur
+                    else:
+                        bb = (
+                            min(bb[0], cur[0]), min(bb[1], cur[1]), min(bb[2], cur[2]),
+                            max(bb[3], cur[3]), max(bb[4], cur[4]), max(bb[5], cur[5]),
+                        )
+                if bb is not None:
+                    out[path] = bb
+            _walk(child, world, path)
+
+    _walk(assy, None, "")
+    return out
+
+
+def _pr4b_cases():
+    from cabineteer.cabinet import CabinetConfig, bays_from_config
+    from cabineteer.joinery import CarcassJoinery, DrawerJoineryStyle
+
+    def _c(**kw):
+        defaults = dict(
+            width=800.0,
+            height=720.0,
+            depth=457.0,
+            side_thickness=18.0,
+            bottom_thickness=18.0,
+            top_thickness=18.0,
+            back_thickness=6.0,
+            shelf_thickness=18.0,
+            drawer_box_thickness=12.0,
+            drawer_slide="blum_tandem_plus_563h",
+            drawer_joinery=DrawerJoineryStyle.DRAWER_LOCK,
+            drawer_corner_lip_mm=2.0,
+            carcass_joinery=CarcassJoinery.FLOATING_TENON,
+            face_top_style="cap",
+            face_bottom_style="flush",
+            openings=[(133.0, "drawer"), (110.0, "drawer"), (110.0, "drawer")],
+        )
+        defaults.update(kw)
+        return CabinetConfig(**defaults)
+
+    uneven_cols = [
+        {
+            "width_mm": 380.0,
+            "openings": [[150, "drawer"], [534, "door"]],
+            "fixed_shelf_positions": [380.0],
+        },
+        {
+            "width_mm": 366.0,
+            "openings": [[150, "drawer"], [150, "drawer"], [384, "door"]],
+            "fixed_shelf_positions": [500.0],
+        },
+    ]
+
+    return [
+        pytest.param([_c()], {}, id="single_bay_drawers_cap"),
+        pytest.param(
+            bays_from_config(
+                _c(
+                    width=800.0,
+                    openings=[],
+                    door_hinge="blum_clip_top_blumotion_110_half",
+                ),
+                uneven_cols,
+            ),
+            {},
+            id="multi_bay_shelves_floors_doors_drawers",
+        ),
+        pytest.param(
+            [
+                _c(
+                    width=600.0,
+                    openings=[(684.0, "door_pair")],
+                    door_hinge="blum_clip_top_blumotion_110_inset",
+                    face_top_style="plain",
+                    face_bottom_style="plain",
+                )
+            ],
+            {},
+            id="inset_door_pair",
+        ),
+        pytest.param(
+            [_c(back_capture="dado", back_style="under_top", back_thickness=12.0)],
+            {"face_top_style": "flush", "face_bottom_style": "plain"},
+            id="dado_back_flush_override",
+        ),
+        pytest.param(
+            [_c(back_capture="half_lap", back_thickness=12.0)],
+            {},
+            id="half_lap_back",
+        ),
+        pytest.param(
+            [_c(carcass_corner_style="miter")],
+            {},
+            id="miter_corner_caveat",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("bay_configs,builder_kw", _pr4b_cases())
+def test_build_multi_bay_cabinet_compiles_ir_once_and_matches_panel_bboxes(
+    bay_configs, builder_kw, monkeypatch
+):
+    """build_multi_bay_cabinet calls compile_cabinet once and every 3D solid
+    matches its Panel3D.bbox (except the documented D12 miter top/bottom caveat).
+    """
+    cq = pytest.importorskip("cadquery")
+
+    import cabineteer.model as model_mod
+    from cabineteer.cabinet import (
+        _IR_CARCASS_RENDER_NAMES,
+        _IR_DRAWER_RENDER_NAMES,
+        bay_x_offsets,
+        build_multi_bay_cabinet,
+    )
+
+    calls: list[model_mod.AssembledCabinet] = []
+    orig_compile = model_mod.compile_cabinet
+
+    def _spy_compile(*args, **kwargs):
+        res = orig_compile(*args, **kwargs)
+        calls.append(res)
+        return res
+
+    monkeypatch.setattr(model_mod, "compile_cabinet", _spy_compile)
+
+    assy, _parts = build_multi_bay_cabinet(
+        bay_configs,
+        include_drawers=True,
+        include_faces=True,
+        include_feet=False,
+        **builder_kw,
+    )
+
+    assert len(calls) == 1, f"Expected compile_cabinet called once, got {len(calls)}"
+    assembled = calls[0]
+    world_boxes = _walk_cq_world_bboxes(assy, cq)
+
+    # Count door leaves per (bay, slot) for single vs pair naming.
+    door_counts: dict[tuple[int, int], int] = {}
+    for p in assembled.panels:
+        if p.role == "door" and p.bay is not None and p.slot is not None:
+            door_counts[(p.bay, p.slot)] = door_counts.get((p.bay, p.slot), 0) + 1
+
+    _, total_width = bay_x_offsets(bay_configs)
+    side_t = float(bay_configs[0].side_thickness)
+
+    div_idx = 0
+    shelf_idx = 0
+    floor_idx = 0
+    matched_paths: set[str] = set()
+
+    for p in assembled.panels:
+        if p.id in _IR_CARCASS_RENDER_NAMES:
+            path = _IR_CARCASS_RENDER_NAMES[p.id]
+        elif p.role == "carcass" and p.canonical == "column_divider":
+            path = f"divider_{div_idx}"
+            div_idx += 1
+        elif p.role == "carcass" and p.canonical.startswith("shelf"):
+            path = f"shelf_{shelf_idx}"
+            shelf_idx += 1
+        elif p.role == "carcass" and p.canonical == "floor":
+            path = f"floor_{floor_idx}"
+            floor_idx += 1
+        elif p.role == "face":
+            path = f"bay{p.bay}_face{p.slot}"
+        elif p.role == "door":
+            n_leaves = door_counts[(p.bay, p.slot)]
+            path = (
+                f"bay{p.bay}_door{p.slot}_{p.leaf}"
+                if n_leaves > 1
+                else f"bay{p.bay}_door{p.slot}"
+            )
+        elif p.role == "drawer_box":
+            child_name = _IR_DRAWER_RENDER_NAMES[(p.canonical, p.leaf)]
+            path = f"bay{p.bay}_drawer{p.slot}/{child_name}"
+        else:
+            raise AssertionError(f"Unhandled IR panel in render parity test: {p}")
+
+        assert path in world_boxes, f"Missing 3D node {path!r} (have {sorted(world_boxes)})"
+        matched_paths.add(path)
+        actual = world_boxes[path]
+
+        if p.bevel_ends and p.id in ("bottom", "top"):
+            # D12 miter caveat: 3D keeps butt-length between sides to avoid
+            # 148k mm³ corner collisions until 45° bevels are modelled.
+            expected = (
+                side_t, p.bbox.y0, p.bbox.z0,
+                total_width - side_t, p.bbox.y1, p.bbox.z1,
+            )
+        else:
+            expected = (
+                p.bbox.x0, p.bbox.y0, p.bbox.z0,
+                p.bbox.x1, p.bbox.y1, p.bbox.z1,
+            )
+
+        assert actual == pytest.approx(expected, abs=0.05), (
+            f"{path} ({p.id}): 3D bbox {actual} != IR bbox {expected}"
+        )
+
+    assert matched_paths == set(world_boxes.keys()), (
+        f"Unexpected extra 3D solids: {set(world_boxes.keys()) - matched_paths}"
+    )
