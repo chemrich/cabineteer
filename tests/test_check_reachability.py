@@ -189,6 +189,16 @@ FIRES = {
                           ColumnConfig(width_mm=376.0,
                                        openings=(to_opening([684, "door"]),))],
                       openings=[]),),
+    "check_assembled_dry_fit":
+        # D10: cabinet-wide fixed shelf colliding with an interior column divider.
+        lambda: (_cfg(width=800.0, height=720.0, depth=457.0,
+                      openings=[],
+                      columns=[
+                          ColumnConfig(width_mm=373.0,
+                                       openings=(to_opening([684, "open"]),)),
+                          ColumnConfig(width_mm=373.0,
+                                       openings=(to_opening([684, "open"]),))],
+                      fixed_shelf_positions=[300.0]),),
 }
 
 # ─── Bucket two: checks no user input can reach, with the reason ──────────

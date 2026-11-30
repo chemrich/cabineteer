@@ -1983,23 +1983,26 @@ SCENARIOS.append(Scenario(
     tags=["workflow", "auto_fix", "describe"],
     difficulty="advanced",
     tool_calls=[
-        # Step 1: Design a cabinet with an oversized stack
+        # Step 1: Design a cabinet with an oversized stack (860 > 804 interior;
+        # 840 mm height gives enough room for 1 door_pair >= 235 mm + 3 Blum
+        # 550H drawers >= 170 mm once auto-fixed, so hinge-plate pilots stay
+        # inside the cabinet sides).
         ToolCall(
             tool="design_cabinet",
             args={
-                "width": 900, "height": 720, "depth": 550,
-                "drawer_config": [[200, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
+                "width": 900, "height": 840, "depth": 550,
+                "drawer_config": [[260, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
             },
             assertions=[
                 Assertion("opening_stack", Op.LEN_EQ, 4),
             ],
         ),
-        # Step 2: Evaluate — should have errors (800 > 684 interior)
+        # Step 2: Evaluate — should have errors (860 > 804 interior)
         ToolCall(
             tool="evaluate_cabinet",
             args={
-                "width": 900, "height": 720, "depth": 550,
-                "drawer_config": [[200, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
+                "width": 900, "height": 840, "depth": 550,
+                "drawer_config": [[260, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
             },
             assertions=[
                 Assertion("summary.errors", Op.GT, 0),
@@ -2010,8 +2013,8 @@ SCENARIOS.append(Scenario(
         ToolCall(
             tool="auto_fix_cabinet",
             args={
-                "width": 900, "height": 720, "depth": 550,
-                "drawer_config": [[200, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
+                "width": 900, "height": 840, "depth": 550,
+                "drawer_config": [[260, "door_pair"], [200, "drawer"], [200, "drawer"], [200, "drawer"]],
             },
             assertions=[
                 Assertion("fixed", Op.IS_TRUE),
@@ -2028,8 +2031,8 @@ SCENARIOS.append(Scenario(
         ToolCall(
             tool="describe_design",
             args={
-                "width": 900, "height": 720, "depth": 550,
-                "drawer_config": [[171, "door_pair"], [171, "drawer"], [171, "drawer"], [171, "drawer"]],
+                "width": 900, "height": 840, "depth": 550,
+                "drawer_config": [[243, "door_pair"], [187, "drawer"], [187, "drawer"], [187, "drawer"]],
             },
             assertions=[
                 Assertion("prose",      Op.CONTAINS, "900 mm"),

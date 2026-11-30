@@ -3229,6 +3229,14 @@ async def list_tools() -> list[types.Tool]:
                         "type": "object",
                         "description": "Inline project payload — same shape as design_project input.",
                     },
+                    "gap_mm": {
+                        "type": "number",
+                        "description": "Horizontal spacing (mm) between adjacent cabinets in the run for worktop collision checks (default 0).",
+                    },
+                    "foot_height_mm": {
+                        "type": "number",
+                        "description": "Optional explicit foot height (mm) from floor to carcass underside for floor-referenced worktop checks. Inferred from leg_key when omitted.",
+                    },
                 },
             },
         ),
@@ -6654,6 +6662,35 @@ async def _tool_evaluate_project(args: dict) -> list[types.TextContent]:
         }
 
     project_issues = check_project_consistency(project)
+    if project.worktop is not None:
+        from .model import PROJECT_ISSUE_CODES, compile_project, verify_project
+        gap_mm = float(args.get("gap_mm", 0.0))
+        raw_foot_h = args.get("foot_height_mm")
+        foot_h = float(raw_foot_h) if raw_foot_h is not None else None
+        try:
+            assembled_proj = compile_project(
+                project, gap_mm=gap_mm, foot_height_mm=foot_h,
+            )
+            for d in verify_project(assembled_proj):
+                if d.code not in PROJECT_ISSUE_CODES:
+                    continue
+                entry: dict[str, Any] = {
+                    "severity": d.severity,
+                    "check": f"dry_fit.{d.code}",
+                    "message": d.message,
+                }
+                if len(d.panel_ids) >= 1:
+                    entry["part_a"] = d.panel_ids[0]
+                if len(d.panel_ids) >= 2:
+                    entry["part_b"] = d.panel_ids[1]
+                if d.measured is not None:
+                    entry["value"] = d.measured
+                if d.limit is not None:
+                    entry["limit"] = d.limit
+                project_issues.append(entry)
+        except (KeyError, ValueError):
+            pass
+
     total_errors   += sum(1 for i in project_issues if i["severity"] == "error")
     total_warnings += sum(1 for i in project_issues if i["severity"] == "warning")
 
