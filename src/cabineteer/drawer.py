@@ -546,6 +546,7 @@ def add_manga_stack(assy: "cq.Assembly", cfg: DrawerConfig) -> None:
 def build_drawer(
     cfg: DrawerConfig,
     include_manga: bool = False,
+    panel_offsets: Optional[dict[str, tuple[float, float, float]]] = None,
 ) -> tuple["cq.Assembly", list[PartInfo]]:
     """Build a complete drawer box assembly.
 
@@ -554,6 +555,12 @@ def build_drawer(
         include_manga: Add the manga scale-reference stack (viewer prop, not a
                        BOM part; see :func:`add_manga_stack`). Raises
                        ``ValueError`` if the interior can't hold the full stack.
+        panel_offsets: Optional pre-computed box-local ``(x, y, z)`` offsets
+                       keyed by render node name (``side_L``, ``side_R``,
+                       ``sub_front``, ``back``, ``bottom``). When supplied
+                       (e.g. projected from ``AssembledCabinet.panels``),
+                       these offsets are used directly instead of recomputing
+                       :func:`drawer_part_offsets`.
 
     Returns:
         Tuple of (cq.Assembly, list of PartInfo for BOM/cutlist).
@@ -614,9 +621,9 @@ def build_drawer(
     COL_FB     = cq.Color(0.96, 0.91, 0.76, 1.0)   # light ash cream  — front/back
     COL_BOTTOM = cq.Color(0.60, 0.46, 0.28, 1.0)   # dark ply brown   — bottom
 
-    # Placement is arithmetic, and it lives in drawer_part_offsets so the
-    # assembly and every probe of it read the same rule.
-    off = drawer_part_offsets(cfg)
+    # Placement is arithmetic: use caller-supplied IR offsets when projected
+    # from AssembledCabinet, otherwise read the shared drawer_part_offsets rule.
+    off = panel_offsets if panel_offsets is not None else drawer_part_offsets(cfg)
 
     assy.add(left_side, name="side_L",
              loc=cq.Location(off["side_L"]), color=COL_SIDE)

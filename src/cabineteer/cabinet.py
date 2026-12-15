@@ -2330,6 +2330,32 @@ def _make_pull_shape(pull_spec, vertical: bool = False) -> "Optional[cq.Workplan
     return cq.Workplane("XY").box(pull_spec.length_mm, proj, bar_h, centered=True)
 
 
+#: Explicit IR -> viewer GLTF node-name map for singleton carcass & cap panels.
+#: Never derive viewer node names directly from ``Panel3D.id``: Three.js
+#: diagnostic colors (``visualize.py`` ``CARCASS_DIAG_COLS``) and
+#: ``test_dimensional_closure.py`` ``render_carcass_name`` depend on these
+#: exact names and global ``_N`` numbering.
+_IR_CARCASS_RENDER_NAMES: dict[str, str] = {
+    "side_L": "left_side",
+    "side_R": "right_side",
+    "bottom": "bottom",
+    "top": "top",
+    "back": "back",
+    "top_front_cap": "top_front_cap",
+}
+
+#: Explicit IR ``(canonical, leaf)`` -> viewer node-name map for drawer-box
+#: children inside each depth-3 ``bay{i}_drawer{j}`` group (required by
+#: ``visualize.py`` ``DRAWER_DIAG_COLS`` and ``O``-key drawer animation).
+_IR_DRAWER_RENDER_NAMES: dict[tuple[str, Optional[int]], str] = {
+    ("drawer_box_side", 0): "side_L",
+    ("drawer_box_side", 1): "side_R",
+    ("drawer_box_front", None): "sub_front",
+    ("drawer_box_back", None): "back",
+    ("drawer_box_bottom", None): "bottom",
+}
+
+
 def build_multi_bay_cabinet(
     bay_configs: list["CabinetConfig"],
     foot_height: Optional[float] = None,
@@ -2419,13 +2445,17 @@ def build_multi_bay_cabinet(
     if not bay_configs:
         raise ValueError("bay_configs must be non-empty")
 
-    # Lazy import to avoid circular dependency (drawer.py imports from cabinet.py)
-    from .drawer import DrawerConfig, build_drawer
+    # Lazy imports to avoid circular dependencies (drawer.py and model.py
+    # both import from cabinet.py).
+    from .drawer import build_drawer
+    from .model import compile_cabinet as _compile_cabinet
 
     all_parts: list[PartInfo] = []
     assy = cq.Assembly(name="multi_bay_cabinet")
 
     n_bays = len(bay_configs)
+    cfg0 = bay_configs[0]
+    cfg_last = bay_configs[-1]
 
     # ── Bay X offsets ──────────────────────────────────────────────────────────
     # Adjacent bays share a single divider panel: the right panel of bay N serves
@@ -2433,37 +2463,66 @@ def build_multi_bay_cabinet(
     # one side_thickness to the left so its interior aligns with the shared panel.
     x_offsets, total_width = bay_x_offsets(bay_configs)
 
-    # ── Show-face geometry — single source of truth ────────────────────────────
-    # face_layout() owns every face/door/cap dimension and position; this
-    # builder only extrudes what it returns. None-valued parameters resolve
-    # inside the layout (face_top_style / face_bottom_style / face_gap from
-    # bay 0's config, face_top_overhang from the door-transition rule). Do
-    # NOT pre-resolve furniture_top from bay_configs[0] here the way this
-    # used to: cfg.furniture_top is a LOSSY derived boolean (it collapses
-    # "flush" and "plain" tops to the same False), so resolving through it
-    # before calling face_layout would silently overwrite a stored "flush"
-    # style with "plain". Pass all three straight through and let
-    # face_layout's own precedence (style kwarg > furniture_top kwarg >
-    # cfg0's stored fields) do the resolving exactly once.
-    _face_panels = face_layout(
-        bay_configs,
-        face_thickness=face_thickness,
-        outer_overlay=outer_overlay,
-        inner_overlay=inner_overlay,
-        face_gap=face_gap,
-        face_bottom_overhang=face_bottom_overhang,
-        face_top_overhang=face_top_overhang,
-        furniture_top=furniture_top,
-        face_top_style=face_top_style,
-        face_bottom_style=face_bottom_style,
+    # ── Compile unified AssembledCabinet IR once ───────────────────────────────
+    # All carcass panels (butt construction), door floors, cap strips, drawer
+    # boxes, faces, and doors are projected from ``assembled.panels`` via the
+    # explicit render-name maps above rather than re-computing ad-hoc offsets.
+    if n_bays == 1:
+        _whole_cfg = dataclasses.replace(cfg0, columns=[])
+        _compile_cols = None
+    else:
+        _whole_cfg = dataclasses.replace(
+            cfg0,
+            width=total_width,
+            columns=[],
+            openings=[],
+            fixed_shelf_positions=[],
+        )
+        _compile_cols = [
+            ColumnConfig(
+                width_mm=b.interior_width,
+                openings=list(b.openings),
+                fixed_shelf_positions=list(b.fixed_shelf_positions),
+            )
+            for b in bay_configs
+        ]
+
+    _face_overrides = {
+        "face_thickness": face_thickness,
+        "outer_overlay": outer_overlay,
+        "inner_overlay": inner_overlay,
+        "face_gap": face_gap,
+        "face_bottom_overhang": face_bottom_overhang,
+        "face_top_overhang": face_top_overhang,
+        "furniture_top": furniture_top,
+        "face_top_style": face_top_style,
+        "face_bottom_style": face_bottom_style,
+    }
+    assembled = _compile_cabinet(
+        _whole_cfg,
+        _compile_cols,
+        face_overrides=_face_overrides,
     )
-    _drawer_face_at = {(p.bay, p.slot): p for p in _face_panels
-                       if p.kind == "drawer_face"}
-    _door_leaves_at: dict[tuple[int, int], list[FacePanel]] = {}
-    for _p in _face_panels:
-        if _p.kind == "door":
-            _door_leaves_at.setdefault((_p.bay, _p.slot), []).append(_p)
-    _top_cap = next((p for p in _face_panels if p.kind == "top_cap"), None)
+
+    # Partition IR panels by role for explicit render projection.
+    _ir_by_id = {p.id: p for p in assembled.panels}
+    _ir_dividers = [p for p in assembled.panels
+                    if p.role == "carcass" and p.canonical == "column_divider"]
+    _ir_shelves = [p for p in assembled.panels
+                   if p.role == "carcass" and p.canonical.startswith("shelf")]
+    _ir_floors = [p for p in assembled.panels
+                  if p.role == "carcass" and p.canonical == "floor"]
+    _ir_top_cap = next((p for p in assembled.panels if p.role == "cap"), None)
+    _ir_drawer_boxes: dict[tuple[int, int], list] = {}
+    _ir_faces: dict[tuple[int, int], object] = {}
+    _ir_doors: dict[tuple[int, int], list] = {}
+    for _p in assembled.panels:
+        if _p.role == "drawer_box" and _p.bay is not None and _p.slot is not None:
+            _ir_drawer_boxes.setdefault((_p.bay, _p.slot), []).append(_p)
+        elif _p.role == "face" and _p.bay is not None and _p.slot is not None:
+            _ir_faces[(_p.bay, _p.slot)] = _p
+        elif _p.role == "door" and _p.bay is not None and _p.slot is not None:
+            _ir_doors.setdefault((_p.bay, _p.slot), []).append(_p)
 
     # Colours — alternate slightly between bays for clarity
     carcass_colours = [
@@ -2477,64 +2536,164 @@ def build_multi_bay_cabinet(
 
     # ── Continuous top/bottom ──────────────────────────────────────────────────
     # One bottom and one top spanning all bays — which is what the cutlist
-    # cuts, always. This used to switch to a per-bay pair whenever a
-    # transition shelf was derived, so an armoire's picture showed two 531.8
-    # bottoms against one 1081.6 on the paper. A door floor is an interior
-    # member like a fixed shelf; it does not divide the case into stacked
-    # boxes, so it does not change what the top and bottom are.
+    # cuts, always. A door floor is an interior member like a fixed shelf; it
+    # does not divide the case into stacked boxes.
     suppress_bay_tb = divider_top_z is None
+    butt = _is_butt(cfg0)
 
-    # ── Carcass bays ───────────────────────────────────────────────────────────
-    for bay_idx, (cfg, bx) in enumerate(zip(bay_configs, x_offsets)):
-        bay_assy, bay_parts = build_cabinet(
-            cfg,
-            suppress_left_side=(bay_idx > 0),           # divider provides left wall
-            suppress_right_side=(bay_idx < n_bays - 1), # divider provides right wall
-            suppress_back=True,                          # single continuous back added below
-            suppress_top=suppress_bay_tb,                # continuous top added below
-            suppress_bottom=suppress_bay_tb,             # continuous bottom added below
-        )
-        col = carcass_colours[bay_idx % len(carcass_colours)]
-        assy.add(bay_assy, name=f"bay_{bay_idx}",
-                 loc=cq.Location((bx, 0, 0)),
-                 color=col)
-        for p in bay_parts:
+    if butt and suppress_bay_tb:
+        # ── Butt carcass projected directly from AssembledCabinet.panels ───────
+        # Sides (preserve shelf-pin holes & back-capture machining via make_side_panel)
+        for ir_id, mirror, side_cfg, col_idx in (
+            ("side_L", False, cfg0, 0),
+            ("side_R", True, cfg_last, n_bays - 1),
+        ):
+            p = _ir_by_id[ir_id]
+            rname = _IR_CARCASS_RENDER_NAMES[ir_id]
+            side_shape = make_side_panel(side_cfg, mirror=mirror)
+            assy.add(
+                side_shape,
+                name=rname,
+                loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
+                color=carcass_colours[col_idx % len(carcass_colours)],
+            )
             all_parts.append(PartInfo(
-                name=f"bay{bay_idx}_{p.name}",
-                shape=p.shape,
-                material_thickness=p.material_thickness,
-                grain_direction=p.grain_direction,
-                edge_band=list(p.edge_band),
-                notes=p.notes,
+                name=rname,
+                shape=side_shape,
+                material_thickness=side_cfg.side_thickness,
+                grain_direction="length",
+                edge_band=["front"],
             ))
 
-    # ── Continuous bottom + top panels (non-stacked only) ──────────────────────
-    if suppress_bay_tb:
-        cfg0 = bay_configs[0]
-        butt = _is_butt(cfg0)
-        if butt:
-            # Butt: panels seat BETWEEN the outer sides at interior width —
-            # the cutlist dims, read from the SAME source the cutlist cuts
-            # from. These two panels are the ones the picture actually
-            # shows (make_top/bottom_panel run only on stacked layouts), so
-            # a private derivation here is a private derivation of the
-            # numbers that matter most: `depth − back_thickness` sat here
-            # until 2026-08 and is exactly the expression D2 was about.
-            # The whole-run config is the object the cutlist sizes from —
-            # one cabinet, its full exterior width, no columns.
-            _whole = dataclasses.replace(cfg0, width=total_width, columns=[])
-            _cont_b = carcass_panel(_whole, "bottom")
-            _cont_t = carcass_panel(_whole, "top")
-            # Miter is not modelled in the render (see make_top_panel), so
-            # take the butt length here too rather than half-draw a corner.
-            cont_panel_width = (_whole.interior_width if _cont_b.bevel_ends
-                                else _cont_b.length)
-            cont_panel_x = cfg0.side_thickness
-            cont_bottom_depth = _cont_b.width
-        else:
-            # Dado/rabbet: spans from the inside-back of the left side
-            # panel's bottom dado to the matching point on the right side —
-            # interior width plus one dado_depth each side.
+        # Continuous bottom & top (preserve back-capture cuts & miter butt-length caveat)
+        for ir_id, capture_face, notes in (
+            ("bottom", "top_z", "continuous bottom — single panel spanning all bays"),
+            ("top", "under_z", "continuous top — single panel spanning all bays"),
+        ):
+            p = _ir_by_id[ir_id]
+            rname = _IR_CARCASS_RENDER_NAMES[ir_id]
+            dx, dy, dz = p.bbox.size
+            if p.bevel_ends:
+                # Miter is not modelled in the render (D12): keep butt-length
+                # between the outer sides so the solid does not collide into them.
+                px_len = total_width - 2.0 * cfg0.side_thickness
+                px_x0 = cfg0.side_thickness
+            else:
+                px_len = dx
+                px_x0 = p.bbox.x0
+            shape = cq.Workplane("XY").box(px_len, dy, dz, centered=False)
+            shape = _cut_back_capture(shape, cfg0, capture_face, dz)
+            assy.add(
+                shape,
+                name=rname,
+                loc=cq.Location((px_x0, p.bbox.y0, p.bbox.z0)),
+                color=cq.Color(0.87, 0.72, 0.53, 1.0),
+            )
+            all_parts.append(PartInfo(
+                name=rname,
+                shape=shape,
+                material_thickness=dz,
+                grain_direction="width",
+                edge_band=["front"],
+                notes=notes,
+            ))
+
+        # Interior vertical dividers (global _N numbering)
+        divider_colour = cq.Color(0.87, 0.72, 0.53, 1.0)
+        for div_idx, p in enumerate(_ir_dividers):
+            dx, dy, dz = p.bbox.size
+            rname = f"divider_{div_idx}"
+            div_shape = cq.Workplane("XY").box(dx, dy, dz, centered=False)
+            assy.add(
+                div_shape,
+                name=rname,
+                loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
+                color=divider_colour,
+            )
+            all_parts.append(PartInfo(
+                name=rname,
+                shape=div_shape,
+                material_thickness=dx,
+                grain_direction="length",
+                edge_band=["front"],
+            ))
+
+        # Fixed shelves (global _N numbering so visualize.py /_\d+$/ stripping works)
+        shelf_colour = cq.Color(0.80, 0.65, 0.45, 1.0)
+        for shelf_idx, p in enumerate(_ir_shelves):
+            dx, dy, dz = p.bbox.size
+            rname = f"shelf_{shelf_idx}"
+            sh_shape = cq.Workplane("XY").box(dx, dy, dz, centered=False)
+            assy.add(
+                sh_shape,
+                name=rname,
+                loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
+                color=shelf_colour,
+            )
+            all_parts.append(PartInfo(
+                name=rname,
+                shape=sh_shape,
+                material_thickness=dz,
+                grain_direction="width",
+                edge_band=["front"],
+            ))
+
+        # Continuous back panel (preserve half-lap perimeter machining)
+        p_back = _ir_by_id["back"]
+        rname_back = _IR_CARCASS_RENDER_NAMES["back"]
+        bx_len, by_len, bz_len = p_back.bbox.size
+        cont_back = cq.Workplane("XY").box(bx_len, by_len, bz_len, centered=False)
+        geo0 = back_capture_geometry(cfg0)
+        if geo0.lap_depth:
+            for x0, z0, ldx, ldz in (
+                (0.0, 0.0, geo0.lap_run, bz_len),
+                (bx_len - geo0.lap_run, 0.0, geo0.lap_run, bz_len),
+                (0.0, 0.0, bx_len, geo0.lap_run),
+                (0.0, bz_len - geo0.lap_run, bx_len, geo0.lap_run),
+            ):
+                cont_back = cont_back.cut(
+                    cq.Workplane("XY")
+                    .transformed(offset=(x0, 0.0, z0))
+                    .box(ldx, geo0.lap_depth, ldz, centered=False))
+        assy.add(
+            cont_back,
+            name=rname_back,
+            loc=cq.Location((p_back.bbox.x0, p_back.bbox.y0, p_back.bbox.z0)),
+            color=cq.Color(0.75, 0.60, 0.40, 0.8),
+        )
+        all_parts.append(PartInfo(
+            name=rname_back,
+            shape=cont_back,
+            material_thickness=by_len,
+            grain_direction="width",
+            notes="1/4 inch plywood — single panel spanning all bays",
+        ))
+    else:
+        # ── Legacy DADO_RABBET or clipped-divider stacked carcass ──────────────
+        for bay_idx, (cfg, bx) in enumerate(zip(bay_configs, x_offsets)):
+            bay_assy, bay_parts = build_cabinet(
+                cfg,
+                suppress_left_side=(bay_idx > 0),           # divider provides left wall
+                suppress_right_side=(bay_idx < n_bays - 1), # divider provides right wall
+                suppress_back=True,                          # single continuous back added below
+                suppress_top=suppress_bay_tb,                # continuous top added below
+                suppress_bottom=suppress_bay_tb,             # continuous bottom added below
+            )
+            col = carcass_colours[bay_idx % len(carcass_colours)]
+            assy.add(bay_assy, name=f"bay_{bay_idx}",
+                     loc=cq.Location((bx, 0, 0)),
+                     color=col)
+            for p in bay_parts:
+                all_parts.append(PartInfo(
+                    name=f"bay{bay_idx}_{p.name}",
+                    shape=p.shape,
+                    material_thickness=p.material_thickness,
+                    grain_direction=p.grain_direction,
+                    edge_band=list(p.edge_band),
+                    notes=p.notes,
+                ))
+
+        if suppress_bay_tb:
             cont_panel_width = (
                 total_width
                 - 2 * cfg0.side_thickness
@@ -2542,179 +2701,133 @@ def build_multi_bay_cabinet(
             )
             cont_panel_x = cfg0.side_thickness - cfg0.dado_depth
             cont_bottom_depth = cfg0.depth - cfg0.back_rabbet_width
-
-        cont_bottom = (
-            cq.Workplane("XY")
-            .box(cont_panel_width, cont_bottom_depth, cfg0.bottom_thickness, centered=False)
-        )
-        if butt:
-            cont_bottom = _cut_back_capture(cont_bottom, cfg0, "top_z",
-                                            cfg0.bottom_thickness)
-        assy.add(cont_bottom, name="bottom",
-                 loc=cq.Location((cont_panel_x, 0, 0)),
-                 color=cq.Color(0.87, 0.72, 0.53, 1.0))
-        all_parts.append(PartInfo(
-            name="bottom",
-            shape=cont_bottom,
-            material_thickness=cfg0.bottom_thickness,
-            grain_direction="width",
-            edge_band=["front"],
-            notes="continuous bottom — single panel spanning all bays",
-        ))
-
-        # Continuous top — depth follows the construction (matches
-        # make_top_panel): dado/rabbet always full depth; butt follows
-        # back_capture, which folds in back_style's full-depth cap.
-        cont_top_depth = _cont_t.width if butt else cfg0.depth
-        cont_top = (
-            cq.Workplane("XY")
-            .box(cont_panel_width, cont_top_depth, cfg0.top_thickness, centered=False)
-        )
-        if butt:
-            cont_top = _cut_back_capture(cont_top, cfg0, "under_z",
-                                         cfg0.top_thickness)
-        cont_top_z = cfg0.height - cfg0.top_thickness
-        assy.add(cont_top, name="top",
-                 loc=cq.Location((cont_panel_x, 0, cont_top_z)),
-                 color=cq.Color(0.87, 0.72, 0.53, 1.0))
-        all_parts.append(PartInfo(
-            name="top",
-            shape=cont_top,
-            material_thickness=cfg0.top_thickness,
-            grain_direction="width",
-            edge_band=["front"],
-            notes="continuous top — single panel spanning all bays",
-        ))
-
-    # ── Interior vertical dividers ─────────────────────────────────────────────
-    # One purpose-built divider per bay boundary, placed at x_offsets[1:].
-    # Depth comes from make_interior_divider, which reads interior_depth —
-    # the back edge lands on the back panel's front face, wherever the
-    # capture puts it.
-    divider_colour = cq.Color(0.87, 0.72, 0.53, 1.0)
-    for div_idx, (div_x, cfg) in enumerate(zip(x_offsets[1:], bay_configs)):
-        div_shape = make_interior_divider(cfg, height_override=divider_top_z)
-        # Butt dividers seat ON the bottom panel (make_interior_divider cut
-        # them short by bottom_thickness); dado dividers run to the floor.
-        div_z = cfg.bottom_thickness if _is_butt(cfg) else 0.0
-        assy.add(div_shape, name=f"divider_{div_idx}",
-                 loc=cq.Location((div_x, 0, div_z)),
-                 color=divider_colour)
-        all_parts.append(PartInfo(
-            name=f"divider_{div_idx}",
-            shape=div_shape,
-            material_thickness=cfg.side_thickness,
-            grain_direction="length",
-            edge_band=["front"],
-        ))
-
-    # ── Continuous back panel ──────────────────────────────────────────────────
-    # A single panel spanning all bays, fitting into the outer side-panel rabbets
-    # and running behind the shared interior dividers.
-    cfg0 = bay_configs[0]
-    cfg_last = bay_configs[-1]
-    if _is_butt(cfg0):
-        # Butt: sized and placed by back_capture. "pocket" seats the back
-        # BETWEEN the outer sides against the interior panels' rear setback,
-        # at a height following back_style; a machined capture runs it into
-        # each member by the engagement and holds it forward by the setback.
-        geo0 = back_capture_geometry(cfg0)
-        cont_back_width = (total_width - cfg0.side_thickness
-                           - cfg_last.side_thickness + 2 * geo0.engagement)
-        cont_back_height = geo0.height
-        back_x = cfg0.side_thickness - geo0.engagement
-        back_y = cfg0.depth - geo0.setback - cfg0.back_thickness
-        back_z = (0.0 if not geo0.machined
-                  else cfg0.bottom_thickness - geo0.engagement)
-    else:
-        cont_back_width = (
-            total_width
-            - (cfg0.side_thickness - cfg0.back_rabbet_depth)   # left rabbet offset
-            - (cfg_last.side_thickness - cfg_last.back_rabbet_depth)  # right rabbet offset
-        )
-        cont_back_height = cfg0.back_panel_height
-        back_x = cfg0.side_thickness - cfg0.back_rabbet_depth
-        back_y = cfg0.depth - cfg0.back_rabbet_width
-        back_z = 0.0
-    cont_back = (
-        cq.Workplane("XY")
-        .box(cont_back_width, cfg0.back_thickness, cont_back_height, centered=False)
-    )
-    if _is_butt(cfg0) and geo0.lap_depth:
-        for x0, z0, dx, dz in (
-            (0.0, 0.0, geo0.lap_run, cont_back_height),
-            (cont_back_width - geo0.lap_run, 0.0, geo0.lap_run, cont_back_height),
-            (0.0, 0.0, cont_back_width, geo0.lap_run),
-            (0.0, cont_back_height - geo0.lap_run, cont_back_width, geo0.lap_run),
-        ):
-            cont_back = cont_back.cut(
+            cont_bottom = (
                 cq.Workplane("XY")
-                .transformed(offset=(x0, 0.0, z0))
-                .box(dx, geo0.lap_depth, dz, centered=False))
-    assy.add(cont_back, name="back",
-             loc=cq.Location((back_x, back_y, back_z)),
-             color=cq.Color(0.75, 0.60, 0.40, 0.8))
-    all_parts.append(PartInfo(
-        name="back",
-        shape=cont_back,
-        material_thickness=cfg0.back_thickness,
-        grain_direction="width",
-        notes="1/4 inch plywood — single panel spanning all bays",
-    ))
-
-    # ── Door floors ────────────────────────────────────────────────────────────
-    # A door standing on anything gets a floor, PER COLUMN, stopping at the
-    # divider — the same panel the cutlist cuts, placed at the same z.
-    #
-    # This block used to invent one panel spanning every bay at min() of the
-    # columns' transitions, on no cutlist and driven clean through the
-    # divider (170,878 mm3 — the divider's whole thickness over its whole
-    # depth). Registered as D8; closed by making it a real part instead of
-    # by deleting it, because a door over a drawer really does need a floor.
-    floor_colour = cq.Color(0.87, 0.72, 0.53, 1.0)
-    floor_nodes: list[str] = []
-    for bay_idx, (bcfg, bx) in enumerate(zip(bay_configs, x_offsets)):
-        for slot in opening_stack(bcfg):
-            if not slot.has_floor:
-                continue
-            fl_panel = (
-                cq.Workplane("XY")
-                .box(bcfg.interior_width, bcfg.interior_depth,
-                     bcfg.shelf_thickness, centered=False)
+                .box(cont_panel_width, cont_bottom_depth, cfg0.bottom_thickness, centered=False)
             )
-            # Numbered globally like divider_0, NOT bay{i}_floor{j}: the
-            # viewer's diagnostic-colour lookup strips a trailing _N and
-            # matches the remainder against a name table, so "bay0_floor1"
-            # would reduce to "bay0_floor" and never match anything.
-            nm = f"floor_{len(floor_nodes)}"
-            floor_nodes.append(nm)
-            assy.add(fl_panel, name=nm,
-                     loc=cq.Location((bx + bcfg.side_thickness, 0.0,
-                                      slot.floor_z)),
-                     color=floor_colour)
+            assy.add(cont_bottom, name="bottom",
+                     loc=cq.Location((cont_panel_x, 0, 0)),
+                     color=cq.Color(0.87, 0.72, 0.53, 1.0))
             all_parts.append(PartInfo(
-                name=nm,
-                shape=fl_panel,
-                material_thickness=bcfg.shelf_thickness,
+                name="bottom",
+                shape=cont_bottom,
+                material_thickness=cfg0.bottom_thickness,
                 grain_direction="width",
                 edge_band=["front"],
-                notes="door floor — the compartment the door closes on",
+                notes="continuous bottom — single panel spanning all bays",
             ))
 
-    # ── Furniture top cap ──────────────────────────────────────────────────────
-    # A thin horizontal strip that extends the top panel forward to the drawer
-    # face plane, creating a flush furniture-style top edge.
-    if _top_cap is not None:
-        top_cap = (
-            cq.Workplane("XY")
-            .box(_top_cap.width, _top_cap.thickness, _top_cap.height,
-                 centered=False)
-        )
-        assy.add(top_cap, name="top_front_cap",
-                 loc=cq.Location((_top_cap.x, -_top_cap.thickness, _top_cap.z)),
-                 color=carcass_colours[0])
+            cont_top = (
+                cq.Workplane("XY")
+                .box(cont_panel_width, cfg0.depth, cfg0.top_thickness, centered=False)
+            )
+            cont_top_z = cfg0.height - cfg0.top_thickness
+            assy.add(cont_top, name="top",
+                     loc=cq.Location((cont_panel_x, 0, cont_top_z)),
+                     color=cq.Color(0.87, 0.72, 0.53, 1.0))
+            all_parts.append(PartInfo(
+                name="top",
+                shape=cont_top,
+                material_thickness=cfg0.top_thickness,
+                grain_direction="width",
+                edge_band=["front"],
+                notes="continuous top — single panel spanning all bays",
+            ))
+
+        divider_colour = cq.Color(0.87, 0.72, 0.53, 1.0)
+        for div_idx, (div_x, cfg) in enumerate(zip(x_offsets[1:], bay_configs)):
+            div_shape = make_interior_divider(cfg, height_override=divider_top_z)
+            div_z = cfg.bottom_thickness if _is_butt(cfg) else 0.0
+            assy.add(div_shape, name=f"divider_{div_idx}",
+                     loc=cq.Location((div_x, 0, div_z)),
+                     color=divider_colour)
+            all_parts.append(PartInfo(
+                name=f"divider_{div_idx}",
+                shape=div_shape,
+                material_thickness=cfg.side_thickness,
+                grain_direction="length",
+                edge_band=["front"],
+            ))
+
+        if butt:
+            p_back = _ir_by_id["back"]
+            bx_len, by_len, bz_len = p_back.bbox.size
+            cont_back = cq.Workplane("XY").box(bx_len, by_len, bz_len, centered=False)
+            geo0 = back_capture_geometry(cfg0)
+            if geo0.lap_depth:
+                for x0, z0, ldx, ldz in (
+                    (0.0, 0.0, geo0.lap_run, bz_len),
+                    (bx_len - geo0.lap_run, 0.0, geo0.lap_run, bz_len),
+                    (0.0, 0.0, bx_len, geo0.lap_run),
+                    (0.0, bz_len - geo0.lap_run, bx_len, geo0.lap_run),
+                ):
+                    cont_back = cont_back.cut(
+                        cq.Workplane("XY")
+                        .transformed(offset=(x0, 0.0, z0))
+                        .box(ldx, geo0.lap_depth, ldz, centered=False))
+            back_x, back_y, back_z = p_back.bbox.x0, p_back.bbox.y0, p_back.bbox.z0
+        else:
+            cont_back_width = (
+                total_width
+                - (cfg0.side_thickness - cfg0.back_rabbet_depth)
+                - (cfg_last.side_thickness - cfg_last.back_rabbet_depth)
+            )
+            cont_back_height = cfg0.back_panel_height
+            back_x = cfg0.side_thickness - cfg0.back_rabbet_depth
+            back_y = cfg0.depth - cfg0.back_rabbet_width
+            back_z = 0.0
+            cont_back = (
+                cq.Workplane("XY")
+                .box(cont_back_width, cfg0.back_thickness, cont_back_height, centered=False)
+            )
+        assy.add(cont_back, name="back",
+                 loc=cq.Location((back_x, back_y, back_z)),
+                 color=cq.Color(0.75, 0.60, 0.40, 0.8))
         all_parts.append(PartInfo(
-            name="top_front_cap",
+            name="back",
+            shape=cont_back,
+            material_thickness=cfg0.back_thickness,
+            grain_direction="width",
+            notes="1/4 inch plywood — single panel spanning all bays",
+        ))
+
+    # ── Door floors (projected from AssembledCabinet.panels, global _N) ───────
+    floor_colour = cq.Color(0.87, 0.72, 0.53, 1.0)
+    for floor_idx, p in enumerate(_ir_floors):
+        dx, dy, dz = p.bbox.size
+        fl_panel = cq.Workplane("XY").box(dx, dy, dz, centered=False)
+        # Numbered globally like divider_0, NOT bay{i}_floor{j}: the viewer's
+        # diagnostic-colour lookup strips a trailing _N and matches the
+        # remainder against CARCASS_DIAG_COLS.
+        nm = f"floor_{floor_idx}"
+        assy.add(
+            fl_panel,
+            name=nm,
+            loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
+            color=floor_colour,
+        )
+        all_parts.append(PartInfo(
+            name=nm,
+            shape=fl_panel,
+            material_thickness=dz,
+            grain_direction="width",
+            edge_band=["front"],
+            notes="door floor — the compartment the door closes on",
+        ))
+
+    # ── Furniture top cap (projected from AssembledCabinet.panels) ─────────────
+    if _ir_top_cap is not None:
+        dx, dy, dz = _ir_top_cap.bbox.size
+        rname_cap = _IR_CARCASS_RENDER_NAMES["top_front_cap"]
+        top_cap = cq.Workplane("XY").box(dx, dy, dz, centered=False)
+        assy.add(
+            top_cap,
+            name=rname_cap,
+            loc=cq.Location((_ir_top_cap.bbox.x0, _ir_top_cap.bbox.y0, _ir_top_cap.bbox.z0)),
+            color=carcass_colours[0],
+        )
+        all_parts.append(PartInfo(
+            name=rname_cap,
             shape=top_cap,
             material_thickness=cfg0.top_thickness,
             grain_direction="width",
@@ -2722,73 +2835,76 @@ def build_multi_bay_cabinet(
             notes="furniture top front cap — spans full cabinet width",
         ))
 
-    # ── Drawer boxes ───────────────────────────────────────────────────────────
+    # ── Drawer boxes (projected from AssembledCabinet.panels, depth-3 group) ──
     if include_drawers:
-        for bay_idx, (cfg, bx) in enumerate(zip(bay_configs, x_offsets)):
-            if not cfg.openings:
-                continue
-
-            for drw_idx, op in enumerate(cfg.openings):
-                if op.opening_type != "drawer":
-                    continue
-                pl = drawer_box_placement(cfg, drw_idx, bay_x=bx)
-                try:
-                    drw_assy, drw_parts = build_drawer(
-                        pl.drawer_config, include_manga=include_manga)
-                except ValueError as e:
-                    raise ValueError(
-                        f"bay{bay_idx}_drawer{drw_idx}: {e}") from None
-
-                assy.add(drw_assy, name=f"bay{bay_idx}_drawer{drw_idx}",
-                         loc=cq.Location((pl.x, pl.y, pl.z)),
-                         color=drawer_colour)
-
-    # ── Drawer faces ───────────────────────────────────────────────────────────
-    # Dimensions and positions come from face_layout(); this block only
-    # extrudes the panels.
-    if include_faces:
-        for (bay_idx, drw_idx), p in _drawer_face_at.items():
-            face_shape = (
-                cq.Workplane("XY")
-                .box(p.width, face_thickness, p.height, centered=False)
+        for (bay_idx, drw_idx), box_panels in _ir_drawer_boxes.items():
+            gx = min(p.bbox.x0 for p in box_panels)
+            gy = min(p.bbox.y0 for p in box_panels)
+            gz = min(p.bbox.z0 for p in box_panels)
+            panel_offsets = {
+                _IR_DRAWER_RENDER_NAMES[(p.canonical, p.leaf)]: (
+                    p.bbox.x0 - gx, p.bbox.y0 - gy, p.bbox.z0 - gz,
+                )
+                for p in box_panels
+            }
+            pl = drawer_box_placement(
+                bay_configs[bay_idx], drw_idx, bay_x=x_offsets[bay_idx],
             )
-            # y = -face_thickness so face sits proud of carcass front
-            assy.add(face_shape,
-                     name=f"bay{bay_idx}_face{drw_idx}",
-                     loc=cq.Location((p.x, -face_thickness, p.z)),
-                     color=face_colour)
+            try:
+                drw_assy, _drw_parts = build_drawer(
+                    pl.drawer_config,
+                    include_manga=include_manga,
+                    panel_offsets=panel_offsets,
+                )
+            except ValueError as e:
+                raise ValueError(
+                    f"bay{bay_idx}_drawer{drw_idx}: {e}") from None
+
+            assy.add(
+                drw_assy,
+                name=f"bay{bay_idx}_drawer{drw_idx}",
+                loc=cq.Location((gx, gy, gz)),
+                color=drawer_colour,
+            )
+
+    # ── Drawer faces (projected from AssembledCabinet.panels) ──────────────────
+    if include_faces:
+        for (bay_idx, drw_idx), p in _ir_faces.items():
+            dx, dy, dz = p.bbox.size
+            face_shape = cq.Workplane("XY").box(dx, dy, dz, centered=False)
+            name = f"bay{bay_idx}_face{drw_idx}"
+            assy.add(
+                face_shape,
+                name=name,
+                loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
+                color=face_colour,
+            )
             all_parts.append(PartInfo(
-                name=f"bay{bay_idx}_face{drw_idx}",
+                name=name,
                 shape=face_shape,
-                material_thickness=face_thickness,
+                material_thickness=dy,
                 grain_direction="width",
                 edge_band=["all"],
             ))
 
-    # ── Door panels ────────────────────────────────────────────────────────────
-    # Render a leaf for every "door" / "door_pair" slot at face_layout's
-    # dimensions: leaf widths come from the HINGE spec (DoorConfig), not the
-    # divider-claim budget — a hinged leaf sits where its hinge puts it.
-    # Heights share the drawer faces' anchored stack so mixed columns align.
+    # ── Door panels (projected from AssembledCabinet.panels) ───────────────────
     if include_faces:
-        for (bay_idx, slot_idx), leaves in _door_leaves_at.items():
+        for (bay_idx, slot_idx), leaves in _ir_doors.items():
             for p in leaves:
-                ds = (
-                    cq.Workplane("XY")
-                    .box(p.width, p.thickness, p.height, centered=False)
-                )
+                dx, dy, dz = p.bbox.size
+                ds = cq.Workplane("XY").box(dx, dy, dz, centered=False)
                 name = (f"bay{bay_idx}_door{slot_idx}_{p.leaf}"
                         if len(leaves) > 1 else f"bay{bay_idx}_door{slot_idx}")
                 assy.add(
                     ds,
                     name=name,
-                    loc=cq.Location((p.x, -p.thickness, p.z)),
+                    loc=cq.Location((p.bbox.x0, p.bbox.y0, p.bbox.z0)),
                     color=face_colour,
                 )
                 all_parts.append(PartInfo(
                     name=name,
                     shape=ds,
-                    material_thickness=p.thickness,
+                    material_thickness=dy,
                     grain_direction="length",
                     edge_band=["all"],
                 ))
@@ -2801,7 +2917,7 @@ def build_multi_bay_cabinet(
         from .pulls import pull_positions as _pull_positions
         pull_colour = cq.Color(0.40, 0.40, 0.45, 1.0)
 
-        for bay_idx, (cfg, bx) in enumerate(zip(bay_configs, x_offsets)):
+        for bay_idx, cfg in enumerate(bay_configs):
             if not cfg.drawer_pull or not cfg.openings:
                 continue
             try:
@@ -2813,14 +2929,15 @@ def build_multi_bay_cabinet(
             if pull_body is None:
                 continue  # flush / recessed pulls have nothing to render
 
-            pull_py = -face_thickness - pull_spec.projection_mm / 2.0
             for drw_idx, _ in enumerate(cfg.openings):
-                p = _drawer_face_at.get((bay_idx, drw_idx))
+                p = _ir_faces.get((bay_idx, drw_idx))
                 if p is None:
                     continue
+                fw, _ft, fh = p.bbox.size
+                pull_py = p.bbox.y0 - pull_spec.projection_mm / 2.0
                 try:
                     placements = _pull_positions(
-                        p.width, p.height, pull_spec, cfg.drawer_pull)
+                        fw, fh, pull_spec, cfg.drawer_pull)
                 except ValueError:
                     continue
 
@@ -2829,13 +2946,13 @@ def build_multi_bay_cabinet(
                     assy.add(
                         pull_body,
                         name=f"bay{bay_idx}_pull{drw_idx}_{p_idx}",
-                        loc=cq.Location((p.x + cx, pull_py, p.z + cz)),
+                        loc=cq.Location((p.bbox.x0 + cx, pull_py, p.bbox.z0 + cz)),
                         color=pull_colour,
                     )
 
     # ── Door pull hardware ─────────────────────────────────────────────────────
     # Place a pull body on every door / door_pair leaf for bays with door_pull
-    # set. Leaf rectangles come from face_layout.
+    # set. Leaf rectangles come from AssembledCabinet.panels.
     if include_faces:
         from .pulls import pull_positions as _pull_positions
         pull_colour = cq.Color(0.40, 0.40, 0.45, 1.0)
@@ -2852,12 +2969,13 @@ def build_multi_bay_cabinet(
             if pull_body is None:
                 continue
 
-            pull_py = -face_thickness - pull_spec.projection_mm / 2.0
             for slot_idx, _ in enumerate(cfg.openings):
-                leaves = _door_leaves_at.get((bay_idx, slot_idx))
+                leaves = _ir_doors.get((bay_idx, slot_idx))
                 if not leaves:
                     continue
                 for p in leaves:
+                    dw, _dt, dh = p.bbox.size
+                    pull_py = p.bbox.y0 - pull_spec.projection_mm / 2.0
                     # Pair: left leaf hinges left (outer), right leaf hinges
                     # right (outer), so both pulls land on the meeting
                     # edges — regardless of cfg.door_hinge_side, which
@@ -2871,11 +2989,11 @@ def build_multi_bay_cabinet(
                         if len(leaves) == 2
                         else f"bay{bay_idx}_doorpull{slot_idx}")
                     cx = door_pull_x_center(
-                        p.width, pull_spec, hs, cfg.door_pull_inset_mm,
+                        dw, pull_spec, hs, cfg.door_pull_inset_mm,
                         vertical=True)
                     try:
                         placements = _pull_positions(
-                            p.width, p.height, pull_spec, cfg.door_pull,
+                            dw, dh, pull_spec, cfg.door_pull,
                             x_override_mm=cx,
                             vertical="upper_third",
                         )
@@ -2886,7 +3004,7 @@ def build_multi_bay_cabinet(
                         assy.add(
                             pull_body,
                             name=f"{pull_name}_{p_idx}",
-                            loc=cq.Location((p.x + _cx, pull_py, p.z + cz)),
+                            loc=cq.Location((p.bbox.x0 + _cx, pull_py, p.bbox.z0 + cz)),
                             color=pull_colour,
                         )
 
