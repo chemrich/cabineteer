@@ -5280,3 +5280,851 @@ def make_diagram_flowable(diagram: StepDiagram, avail_w: float, avail_h: float):
             c.restoreState()
 
     return _StepDiagramFlowable(diagram, float(avail_w), float(avail_h))
+
+
+# ─── Interior Slide & Shelf-Pin Wall Drilling Cards ──────────────────────────
+
+_INT_WALL_FILL = "#f5efe6"
+_INT_WALL_STROKE = "#334155"
+_INT_FRONT_COLOR = "#1d4ed8"
+_INT_FLOOR_COLOR = "#0f172a"
+_INT_MOVENTO_FILL = "#fef3c7"
+_INT_MOVENTO_STROKE = "#b45309"
+_INT_TANDEM_FILL = "#dbeafe"
+_INT_TANDEM_STROKE = "#1d4ed8"
+_INT_STAGGER_COLOR = "#b91c1c"
+_INT_PIN_STROKE = "#0f766e"
+_INT_PIN_FILL = "#ccfbf1"
+_INT_FIXED_SHELF_FILL = "#e2e8f0"
+_INT_FIXED_SHELF_STROKE = "#475569"
+
+
+def _fmt_inch_32(mm: float) -> str:
+    """Format millimetres to the nearest 1/32 inch (pure Python)."""
+    thirty_seconds = round((mm / 25.4) * 32)
+    whole = thirty_seconds // 32
+    rem = thirty_seconds % 32
+    if rem == 0:
+        return f'{whole}"'
+    num, den = rem, 32
+    while num % 2 == 0 and den > 1:
+        num //= 2
+        den //= 2
+    if whole == 0:
+        return f'{num}/{den}"'
+    return f'{whole} {num}/{den}"'
+
+
+@dataclass(frozen=True)
+class InteriorSlideTrack:
+    """One drawer-slide mounting track on a cabinet wall face."""
+
+    slot_label: str
+    slide_name: str
+    slide_key: str
+    is_movento: bool
+    z_floor_mm: float        # bottom resting edge of runner above inside floor (Z = 0)
+    z_hole_mm: float         # screw-hole centerline (+38 Movento, +37 Tandem)
+    front_setback_mm: float  # 0.0 FLUSH for Movento on <=13 mm sub-front; 3.0 otherwise
+    profile_len_mm: float    # actual metal runner length (e.g. 544 mm 769 / 548 mm 563H)
+    profile_h_mm: float      # actual runner height (47.5 mm Movento / 42.0 mm Tandem)
+    staggered: bool = False
+
+
+@dataclass(frozen=True)
+class InteriorShelfPinGrid:
+    """One adjustable shelf-pin boring grid (32 mm pitch) on a cabinet wall face."""
+
+    y_front_mm: float
+    y_rear_mm: float
+    z_start_mm: float
+    z_end_mm: float
+    pitch_mm: float = 32.0
+    ref_shelf_z_mm: Optional[float] = None
+    is_outer_side: bool = False
+
+
+@dataclass(frozen=True)
+class InteriorFixedShelf:
+    """One fixed (Domino/dado) shelf band plotted on inside-floor datum."""
+
+    z_bot_mm: float
+    z_top_mm: float
+    label: str
+
+
+@dataclass(frozen=True)
+class InteriorDrillingPlan:
+    """Complete visual bench drilling packet for one cabinet design."""
+
+    cabinet_name: str
+    copies: int
+    interior_depth_mm: float
+    interior_height_mm: float
+    side_thickness_mm: float
+    drawer_box_thickness_mm: float
+    summary_line: str
+    overview_diagram: StepDiagram
+    wall_cards: tuple[StepDiagram, ...]
+
+
+def build_wall_drilling_card(
+    *,
+    title: str,
+    subtitle: str,
+    interior_depth_mm: float,
+    interior_height_mm: float,
+    front_on_left: bool,
+    slides: tuple[InteriorSlideTrack, ...] = (),
+    shelf_pins: Optional[InteriorShelfPinGrid] = None,
+    fixed_shelves: tuple[InteriorFixedShelf, ...] = (),
+    badge_note: Optional[str] = None,
+    footer_note: str = "",
+    canvas_w: float = 520.0,
+    canvas_h: float = 326.0,
+) -> StepDiagram:
+    """Build a 1-up full-width (1:1 pt -> 10-12 pt text) flat wall drilling card.
+
+    Coordinate convention:
+      - ``Z = 0`` is the INSIDE TOP FACE of the bottom panel (post-glue-up datum).
+      - ``Y = 0`` is the FRONT edge of the carcass (highlighted in blue).
+      - Slide Z dimensions point directly to the BOTTOM resting edge of each runner.
+    """
+    prims: list = []
+
+    pad_left = 20.0
+    pad_right = 175.0
+    pad_top = 56.0
+    pad_bottom = 52.0
+
+    avail_w = canvas_w - pad_left - pad_right
+    avail_h = canvas_h - pad_top - pad_bottom
+    scale = min(
+        avail_w / max(interior_depth_mm, 1.0),
+        avail_h / max(interior_height_mm, 1.0),
+    )
+
+    wall_w = interior_depth_mm * scale
+    wall_h = interior_height_mm * scale
+    wx0 = pad_left + (avail_w - wall_w) * 0.5
+    wy0 = pad_top + (avail_h - wall_h) * 0.5
+    wx1 = wx0 + wall_w
+    wy1 = wy0 + wall_h
+
+    def pt(y_mm: float, z_mm: float) -> tuple[float, float]:
+        x = (wx0 + y_mm * scale) if front_on_left else (wx1 - y_mm * scale)
+        y = wy1 - z_mm * scale
+        return (x, y)
+
+    # Outer card border
+    prims.append(RectPrim(
+        1.0, 1.0, canvas_w - 2.0, canvas_h - 2.0,
+        fill="#ffffff", stroke="#94a3b8", stroke_width=0.9, rx=5.0,
+    ))
+
+    # Header title & subtitle (12 pt title, 9.5 pt subtitle)
+    prims.append(TextPrim(
+        12.0, 16.0, title, font_size=12.0, color="#0f172a", anchor="start", bold=True,
+    ))
+    prims.append(TextPrim(
+        12.0, 30.0, subtitle, font_size=9.5, color="#334155", anchor="start", bold=False,
+    ))
+
+    # Optional stagger badge top-right
+    if badge_note:
+        bw = max(125.0, len(badge_note) * 6.4 + 18.0)
+        bx = canvas_w - bw - 10.0
+        prims.append(RectPrim(
+            bx, 6.0, bw, 18.0,
+            fill="#fef2f2", stroke=_INT_STAGGER_COLOR, stroke_width=1.1, rx=4.0,
+        ))
+        prims.append(TextPrim(
+            bx + bw * 0.5, 18.5, badge_note,
+            font_size=9.5, color=_INT_STAGGER_COLOR, anchor="middle", bold=True,
+        ))
+
+    # Scaled wall panel rectangle
+    prims.append(RectPrim(
+        wx0, wy0, wall_w, wall_h,
+        fill=_INT_WALL_FILL, stroke=_INT_WALL_STROKE, stroke_width=1.3,
+    ))
+
+    # Subtle 6 mm rear back-rabbet shading on rear edge
+    rear_band_w = max(4.0, 6.0 * scale)
+    rx = (wx1 - rear_band_w) if front_on_left else wx0
+    prims.append(RectPrim(rx, wy0, rear_band_w, wall_h, fill="#cbd5e1", stroke="none"))
+    rear_lbl_x = wx1 if front_on_left else wx0
+    rear_anchor = "end" if front_on_left else "start"
+    prims.append(TextPrim(
+        rear_lbl_x, wy0 - 6.0, f"BACK (Y={interior_depth_mm:.0f})",
+        font_size=9.0, color="#475569", anchor=rear_anchor, bold=False,
+    ))
+
+    # Bold blue FRONT edge highlight bar + label
+    fx = wx0 if front_on_left else wx1
+    f_anchor = "start" if front_on_left else "end"
+    prims.append(LinePrim(fx, wy0, fx, wy1, stroke=_INT_FRONT_COLOR, stroke_width=3.5))
+    prims.append(TextPrim(
+        fx, wy0 - 6.0, "FRONT (Y=0)",
+        font_size=10.0, color=_INT_FRONT_COLOR, anchor=f_anchor, bold=True,
+    ))
+
+    # Bold INSIDE FLOOR (Z = 0) datum line + centered label (never crossed by ticks)
+    prims.append(LinePrim(
+        wx0 - 8.0, wy1, wx1 + 8.0, wy1, stroke=_INT_FLOOR_COLOR, stroke_width=2.2,
+    ))
+    prims.append(TextPrim(
+        (wx0 + wx1) * 0.5, wy1 + 14.0, "INSIDE FLOOR (Z = 0)",
+        font_size=9.5, color=_INT_FLOOR_COLOR, anchor="middle", bold=True,
+    ))
+
+    # Right-hand Z rail header
+    if slides:
+        prims.append(TextPrim(
+            wx1 + 14.0, wy0 - 6.0, "Z = RUNNER BOTTOM",
+            font_size=9.5, color="#0f172a", anchor="start", bold=True,
+        ))
+    elif shelf_pins is not None:
+        prims.append(TextPrim(
+            wx1 + 14.0, wy0 - 6.0, "SHELF PIN GRID",
+            font_size=9.5, color=_INT_PIN_STROKE, anchor="start", bold=True,
+        ))
+    elif fixed_shelves:
+        prims.append(TextPrim(
+            wx1 + 14.0, wy0 - 6.0, "FIXED SHELVES",
+            font_size=9.5, color="#334155", anchor="start", bold=True,
+        ))
+
+    # ── Fixed shelf bands ────────────────────────────────────────────────────
+    for fs in fixed_shelves:
+        _, y_bot = pt(0.0, fs.z_bot_mm)
+        _, y_top = pt(0.0, fs.z_top_mm)
+        prims.append(RectPrim(
+            wx0 + 1.0, y_top, wall_w - 2.0, max(2.0, y_bot - y_top),
+            fill=_INT_FIXED_SHELF_FILL, stroke=_INT_FIXED_SHELF_STROKE, stroke_width=1.1,
+        ))
+        prims.append(TextPrim(
+            (wx0 + wx1) * 0.5, y_top - 4.5, fs.label,
+            font_size=9.0, color="#334155", anchor="middle", bold=True,
+        ))
+        prims.append(LinePrim(
+            wx1, y_bot, wx1 + 10.0, y_bot,
+            stroke=_INT_FIXED_SHELF_STROKE, stroke_width=1.0, dash=(2.5, 2.0),
+        ))
+        prims.append(TextPrim(
+            wx1 + 14.0, y_bot + 3.5, f"{fs.z_bot_mm:.0f} mm ({_fmt_inch_32(fs.z_bot_mm)})",
+            font_size=9.5, color="#334155", anchor="start", bold=True,
+        ))
+        prims.append(TextPrim(
+            wx1 + 14.0, y_bot + 15.0, "Fixed shelf underside",
+            font_size=8.8, color="#475569", anchor="start",
+        ))
+
+    # ── Shelf-pin grid ───────────────────────────────────────────────────────
+    if shelf_pins is not None:
+        zs: list[float] = []
+        z_cur = shelf_pins.z_start_mm
+        while z_cur <= shelf_pins.z_end_mm + 0.01:
+            zs.append(z_cur)
+            z_cur += shelf_pins.pitch_mm
+
+        if zs:
+            if shelf_pins.ref_shelf_z_mm is not None:
+                _, sy = pt(0.0, shelf_pins.ref_shelf_z_mm)
+                prims.append(LinePrim(
+                    wx0 + 4.0, sy, wx1 - 4.0, sy,
+                    stroke="#64748b", stroke_width=1.0, dash=(4.0, 3.0),
+                ))
+                prims.append(TextPrim(
+                    (wx0 + wx1) * 0.5, sy - 5.0,
+                    f"suggested shelf ~{shelf_pins.ref_shelf_z_mm:.0f} mm",
+                    font_size=9.0, color="#475569", anchor="middle",
+                ))
+
+            r_pin = max(2.6, 2.5 * scale)
+            for y_row in (shelf_pins.y_front_mm, shelf_pins.y_rear_mm):
+                x_row, _ = pt(y_row, 0.0)
+                _, y_bot = pt(y_row, zs[0])
+                _, y_top = pt(y_row, zs[-1])
+                prims.append(LinePrim(
+                    x_row, y_top, x_row, y_bot,
+                    stroke="#99f6e4", stroke_width=1.0, dash=(2.5, 2.5),
+                ))
+                for z_val in zs:
+                    cx, cy = pt(y_row, z_val)
+                    prims.append(CirclePrim(
+                        cx, cy, r_pin,
+                        fill=_INT_PIN_FILL, stroke=_INT_PIN_STROKE, stroke_width=1.1,
+                    ))
+
+            z_rail_x = wx1 + 14.0
+            _, y_z0 = pt(0.0, zs[0])
+            _, y_z1 = pt(0.0, zs[-1])
+            prims.append(LinePrim(
+                wx1, y_z0, z_rail_x + 4.0, y_z0,
+                stroke=_INT_PIN_STROKE, stroke_width=0.9, dash=(2.5, 2.0),
+            ))
+            prims.append(LinePrim(
+                wx1, y_z1, z_rail_x + 4.0, y_z1,
+                stroke=_INT_PIN_STROKE, stroke_width=0.9, dash=(2.5, 2.0),
+            ))
+            prims.append(LinePrim(
+                z_rail_x, y_z1, z_rail_x, y_z0, stroke=_INT_PIN_STROKE, stroke_width=1.2,
+            ))
+            prims.append(TextPrim(
+                z_rail_x + 8.0, y_z1 + 3.5,
+                f"Top: {zs[-1]:.0f} mm ({_fmt_inch_32(zs[-1])})",
+                font_size=10.5, color=_INT_PIN_STROKE, anchor="start", bold=True,
+            ))
+            prims.append(TextPrim(
+                z_rail_x + 8.0, y_z0 + 3.5,
+                f"Start: {zs[0]:.0f} mm ({_fmt_inch_32(zs[0])})",
+                font_size=10.5, color=_INT_PIN_STROKE, anchor="start", bold=True,
+            ))
+            mid_y = (y_z0 + y_z1) * 0.5
+            prims.append(TextPrim(
+                z_rail_x + 8.0, mid_y - 10.0, f"{len(zs)} holes / row",
+                font_size=10.5, color="#0f172a", anchor="start", bold=True,
+            ))
+            prims.append(TextPrim(
+                z_rail_x + 8.0, mid_y + 4.0, f"{shelf_pins.pitch_mm:.0f} mm pitch",
+                font_size=10.0, color="#334155", anchor="start",
+            ))
+            prims.append(TextPrim(
+                z_rail_x + 8.0, mid_y + 18.0, "\u00d85 x 10 mm deep",
+                font_size=10.0, color=_INT_PIN_STROKE, anchor="start", bold=True,
+            ))
+
+            if not slides:
+                y_lbl_y = wy1 + 30.0
+                xf, _ = pt(shelf_pins.y_front_mm, 0.0)
+                xr, _ = pt(shelf_pins.y_rear_mm, 0.0)
+                prims.append(LinePrim(
+                    xf, wy1 + 18.0, xf, y_lbl_y - 10.0,
+                    stroke=_INT_PIN_STROKE, stroke_width=0.9,
+                ))
+                prims.append(LinePrim(
+                    xr, wy1 + 18.0, xr, y_lbl_y - 10.0,
+                    stroke=_INT_PIN_STROKE, stroke_width=0.9,
+                ))
+                prims.append(TextPrim(
+                    xf, y_lbl_y, f"Y={shelf_pins.y_front_mm:.0f} mm",
+                    font_size=9.5, color=_INT_PIN_STROKE, anchor="middle", bold=True,
+                ))
+                rear_note = (
+                    f"Y={shelf_pins.y_rear_mm:.0f} mm (37 in-back / 43 outer)"
+                    if shelf_pins.is_outer_side
+                    else f"Y={shelf_pins.y_rear_mm:.0f} mm (37 from back)"
+                )
+                prims.append(TextPrim(
+                    xr, y_lbl_y, rear_note,
+                    font_size=9.5, color=_INT_PIN_STROKE, anchor="middle", bold=True,
+                ))
+
+    # ── Drawer slide tracks ──────────────────────────────────────────────────
+    if slides:
+        for tr in slides:
+            fill_c = _INT_MOVENTO_FILL if tr.is_movento else _INT_TANDEM_FILL
+            stroke_c = _INT_MOVENTO_STROKE if tr.is_movento else _INT_TANDEM_STROKE
+            x_a, y_bot = pt(tr.front_setback_mm, tr.z_floor_mm)
+            x_b, y_top = pt(
+                min(interior_depth_mm - 2.0, tr.front_setback_mm + tr.profile_len_mm),
+                tr.z_floor_mm + tr.profile_h_mm,
+            )
+            _, y_hole = pt(tr.front_setback_mm, tr.z_hole_mm)
+            bx0, bx1 = min(x_a, x_b), max(x_a, x_b)
+
+            prims.append(RectPrim(
+                bx0, y_top, max(8.0, bx1 - bx0), max(6.0, y_bot - y_top),
+                fill=fill_c, stroke=stroke_c, stroke_width=1.1, rx=1.5,
+            ))
+
+            # Emphasized bottom resting flange (offset 1.5 pt above floor line for S0)
+            flange_y = (y_bot - 1.5) if tr.z_floor_mm < 1.0 else y_bot
+            prims.append(LinePrim(bx0, flange_y, bx1, flange_y, stroke=stroke_c, stroke_width=2.2))
+
+            # Screw-hole centerline + schematic stamped-hole dots
+            prims.append(LinePrim(
+                bx0 + 6.0, y_hole, bx1 - 6.0, y_hole,
+                stroke=stroke_c, stroke_width=0.6, dash=(3.0, 2.5),
+            ))
+            hole_c = _INT_STAGGER_COLOR if tr.staggered else stroke_c
+            sample_fracs = (0.12, 0.34, 0.56, 0.78) if tr.staggered else (0.07, 0.28, 0.50, 0.85)
+            eff_len = min(interior_depth_mm - 2.0 - tr.front_setback_mm, tr.profile_len_mm)
+            for frac in sample_fracs:
+                hy = tr.front_setback_mm + eff_len * frac
+                hx, _ = pt(hy, tr.z_hole_mm)
+                prims.append(CirclePrim(hx, y_hole, 2.5, fill=hole_c, stroke="#ffffff", stroke_width=0.6))
+
+            # Clean tag above runner body
+            setback_lbl = (
+                "0 mm FLUSH" if tr.front_setback_mm == 0.0
+                else f"{tr.front_setback_mm:.0f} mm back"
+            )
+            tag = f"{tr.slot_label}: {tr.slide_name} ({setback_lbl})"
+            prims.append(TextPrim(
+                (bx0 + bx1) * 0.5, y_top - 3.5, tag,
+                font_size=8.8, color=stroke_c, anchor="middle", bold=True,
+            ))
+
+            # Right-hand Z rail pointing directly to runner bottom edge
+            tick_y = (y_bot - 1.5) if tr.z_floor_mm < 1.0 else y_bot
+            prims.append(LinePrim(wx1, tick_y, wx1 + 10.0, tick_y, stroke=stroke_c, stroke_width=1.2))
+            if tr.z_floor_mm < 0.5:
+                z_txt = '0 mm (floor)'
+                imp_txt = '0"'
+            else:
+                z_txt = f"{tr.z_floor_mm:.0f} mm"
+                imp_txt = f"({_fmt_inch_32(tr.z_floor_mm)})"
+            prims.append(TextPrim(
+                wx1 + 14.0, tick_y + 3.5, f"{z_txt}  {imp_txt}",
+                font_size=10.5, color="#0f172a", anchor="start", bold=True,
+            ))
+
+        if slides[0].staggered:
+            inst = "STAGGERED: rest rail on Z spacer; drill 4-5 screws in alternate stamped holes (>=25 mm off opposite face)"
+            inst_c = _INT_STAGGER_COLOR
+        else:
+            inst = "Use rail on Z spacer + front setback gauge as template; drive 4-5 screws through stamped holes"
+            inst_c = "#334155"
+        prims.append(TextPrim(
+            canvas_w * 0.5, wy1 + 31.0, inst,
+            font_size=9.0, color=inst_c, anchor="middle", bold=slides[0].staggered,
+        ))
+
+    if footer_note:
+        prims.append(TextPrim(
+            12.0, canvas_h - 6.0, footer_note,
+            font_size=8.8, color="#475569", anchor="start", bold=False,
+        ))
+
+    return StepDiagram(
+        step_index=0,
+        title=title,
+        caption=subtitle,
+        kind="interior_wall",
+        width=canvas_w,
+        height=canvas_h,
+        primitives=tuple(prims),
+    )
+
+
+def _slide_short_name(slide_key: str) -> str:
+    low = slide_key.lower()
+    if "movento" in low and "769" in low:
+        return "Movento 769"
+    if "movento" in low and "760" in low:
+        return "Movento 760H"
+    if "563h" in low:
+        return "Tandem 563H"
+    if "563f" in low:
+        return "Tandem 563F"
+    if "550h" in low:
+        return "Tandem 550H"
+    return slide_key.replace("_", " ").title()
+
+
+def _slide_profile_len_mm(slide_key: str, interior_depth_mm: float) -> float:
+    from .hardware import get_slide
+
+    try:
+        spec = get_slide(slide_key)
+        fits = [ln for ln in spec.available_lengths if ln + 15.0 <= interior_depth_mm]
+        nom = float(max(fits)) if fits else float(min(spec.available_lengths))
+    except Exception:
+        nom = min(533.0, max(229.0, interior_depth_mm - 50.0))
+    # Real Blum 21" (533 mm) metal rails extend ~11 mm (769) / ~15 mm (563H) past nominal
+    extra = 11.0 if "movento" in slide_key.lower() else 15.0
+    return min(interior_depth_mm - 4.0, nom + extra)
+
+
+def build_interior_drilling_plan(
+    cfg,
+    *,
+    cabinet_name: str = "Cabinet",
+    copies: int = 1,
+    id_map: Optional[dict[str, str]] = None,
+    assembled=None,
+) -> Optional[InteriorDrillingPlan]:
+    """Build 3D wall key + 1-up full-width wall drilling cards for a cabinet.
+
+    Single-compile IR projection: reuses ``assembled`` when provided.
+    Returns ``None`` if the cabinet has no drawer slides, shelf-pin grids, or
+    fixed shelves to map.
+    """
+    from .cabinet import bays_from_config, opening_stack
+    from .model import compile_cabinet
+
+    ac = assembled if assembled is not None else compile_cabinet(cfg)
+    id_lookup = id_map or {}
+
+    side_t = float(getattr(cfg, "side_thickness", 18.0))
+    bot_t = float(getattr(cfg, "bottom_thickness", 18.0))
+    top_t = float(getattr(cfg, "top_thickness", 18.0))
+    int_d = float(cfg.interior_depth)
+    int_h = float(cfg.interior_height)
+    box_t = float(getattr(cfg, "drawer_box_thickness", 12.0))
+    default_slide = str(getattr(cfg, "drawer_slide", "blum_tandem_plus_563h"))
+    adj_pins_enabled = bool(getattr(cfg, "adj_shelf_holes", False))
+    pin_start_cfg = float(getattr(cfg, "shelf_pin_start_z", 80.0))
+    pin_end_cfg = float(getattr(cfg, "shelf_pin_end_z", max(80.0, int_h - 80.0)))
+
+    bays = bays_from_config(cfg)
+    if not bays:
+        return None
+
+    # Compute each bay's X span in cabinet coordinates
+    bay_x_spans: list[tuple[float, float]] = []
+    cur_x = side_t
+    for bay in bays:
+        w = float(bay.interior_width)
+        bay_x_spans.append((cur_x, cur_x + w))
+        cur_x += w + side_t
+
+    # Pre-collect compiled fixed shelves from IR (canonical may be "shelf",
+    # "shelf_1", "fixed_shelf", etc.)
+    ir_shelves = [
+        p for p in ac.panels
+        if p.role == "carcass" and (
+            p.canonical == "shelf"
+            or p.canonical.startswith("shelf_")
+            or p.canonical.startswith("fixed_shelf")
+        )
+    ]
+
+    # Build per-bay hardware contents (slides, fixed shelves, shelf-pin grids)
+    bay_slides: list[tuple[InteriorSlideTrack, ...]] = []
+    bay_fixed: list[tuple[InteriorFixedShelf, ...]] = []
+    bay_pins_base: list[Optional[InteriorShelfPinGrid]] = []
+    bay_descs: list[str] = []
+
+    for bi, bay in enumerate(bays):
+        bx0, bx1 = bay_x_spans[bi]
+        bw = float(bay.interior_width)
+        slots = opening_stack(bay)
+
+        # Drawer slides in this bay
+        tracks: list[InteriorSlideTrack] = []
+        open_zones: list[tuple[float, float, str]] = []
+        for s in slots:
+            z0 = float(s.z) - bot_t
+            oh = float(s.opening.height_mm)
+            if s.opening.opening_type == "drawer":
+                sk = str(s.opening.slide_key or default_slide)
+                is_mov = "movento" in sk.lower()
+                # Blum Movento 769/760H on <=13 mm sub-fronts mounts FLUSH (0 mm)
+                setback = 0.0 if (is_mov and box_t <= 13.0) else 3.0
+                tracks.append(InteriorSlideTrack(
+                    slot_label=f"S{s.index}",
+                    slide_name=_slide_short_name(sk),
+                    slide_key=sk,
+                    is_movento=is_mov,
+                    z_floor_mm=z0,
+                    z_hole_mm=z0 + (38.0 if is_mov else 37.0),
+                    front_setback_mm=setback,
+                    profile_len_mm=_slide_profile_len_mm(sk, int_d),
+                    profile_h_mm=47.5 if is_mov else 42.0,
+                    staggered=False,
+                ))
+            else:
+                open_zones.append((z0, z0 + oh, str(s.opening.opening_type)))
+
+        # Fixed shelves overlapping this bay in X
+        fixed_list: list[InteriorFixedShelf] = []
+        for sp in ir_shelves:
+            if sp.bbox.x1 > bx0 + 1.0 and sp.bbox.x0 < bx1 - 1.0:
+                zb = float(sp.bbox.z0) - bot_t
+                zt = float(sp.bbox.z1) - bot_t
+                fixed_list.append(InteriorFixedShelf(
+                    z_bot_mm=zb,
+                    z_top_mm=zt,
+                    label="FIXED DOMINO SHELF (NO PINS)",
+                ))
+        fixed_list.sort(key=lambda f: f.z_bot_mm)
+
+        # Adjustable shelf pins: only when enabled, bay has open/door zone,
+        # and no Domino-fixed shelf already occupies that bay.
+        pin_grid: Optional[InteriorShelfPinGrid] = None
+        if adj_pins_enabled and open_zones and not fixed_list:
+            oz0, oz1, otype = max(open_zones, key=lambda z: z[1] - z[0])
+            # System-32 aligned start/end safely inside the open/door zone
+            # (clears upper hinge plates on door bays and runner below/above)
+            min_z = max(oz0 + 84.0, pin_start_cfg - bot_t)
+            # Snap to 32 mm grid anchored at 116 mm (or 84 mm for short zones)
+            anchor = 84.0 if (oz1 - oz0) < 600.0 else 116.0
+            n_start = math.ceil((min_z - anchor - 1e-6) / 32.0)
+            z_start = anchor + max(0, n_start) * 32.0
+            top_margin = 140.0 if otype in ("door", "door_pair") else 100.0
+            max_z = min(oz1 - top_margin, pin_end_cfg - bot_t)
+            if max_z >= z_start + 32.0:
+                n_steps = int((max_z - z_start) // 32.0)
+                z_end = z_start + n_steps * 32.0
+                mid_idx = n_steps // 2
+                ref_z = z_start + mid_idx * 32.0
+                pin_grid = InteriorShelfPinGrid(
+                    y_front_mm=37.0,
+                    y_rear_mm=max(69.0, int_d - 37.0),
+                    z_start_mm=z_start,
+                    z_end_mm=z_end,
+                    pitch_mm=32.0,
+                    ref_shelf_z_mm=ref_z,
+                    is_outer_side=False,
+                )
+
+        bay_slides.append(tuple(tracks))
+        bay_fixed.append(tuple(fixed_list))
+        bay_pins_base.append(pin_grid)
+
+        if tracks and fixed_list:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): fixed shelf + {len(tracks)} drawer(s)")
+        elif tracks and pin_grid is not None:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): shelf pins + {len(tracks)} drawer(s)")
+        elif tracks:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): {len(tracks)} drawer(s)")
+        elif fixed_list:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): fixed shelf")
+        elif pin_grid is not None:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): open cubby (shelf pins)")
+        else:
+            bay_descs.append(f"Bay {bi} ({bw:g} W): open")
+
+    has_any = any(bay_slides) or any(bay_fixed) or any(p is not None for p in bay_pins_base)
+    if not has_any:
+        return None
+
+    # Helper to look up cutlist part IDs
+    side_pid = id_lookup.get("side") or ""
+    div_pid = id_lookup.get("column_divider") or ""
+    side_tag = f"  [Part {side_pid}]" if side_pid else ""
+    div_tag = f"  [Part {div_pid}]" if div_pid else ""
+
+    def _stagger_tracks(tracks: tuple[InteriorSlideTrack, ...]) -> tuple[InteriorSlideTrack, ...]:
+        return tuple(
+            InteriorSlideTrack(
+                slot_label=t.slot_label,
+                slide_name=t.slide_name,
+                slide_key=t.slide_key,
+                is_movento=t.is_movento,
+                z_floor_mm=t.z_floor_mm,
+                z_hole_mm=t.z_hole_mm,
+                front_setback_mm=t.front_setback_mm,
+                profile_len_mm=t.profile_len_mm,
+                profile_h_mm=t.profile_h_mm,
+                staggered=True,
+            )
+            for t in tracks
+        )
+
+    def _with_outer_flag(pg: Optional[InteriorShelfPinGrid], is_outer: bool) -> Optional[InteriorShelfPinGrid]:
+        if pg is None:
+            return None
+        return InteriorShelfPinGrid(
+            y_front_mm=pg.y_front_mm,
+            y_rear_mm=pg.y_rear_mm,
+            z_start_mm=pg.z_start_mm,
+            z_end_mm=pg.z_end_mm,
+            pitch_mm=pg.pitch_mm,
+            ref_shelf_z_mm=pg.ref_shelf_z_mm,
+            is_outer_side=is_outer,
+        )
+
+    def _face_subtitle(
+        bi: int,
+        tracks: tuple[InteriorSlideTrack, ...],
+        pg: Optional[InteriorShelfPinGrid],
+        fixed: tuple[InteriorFixedShelf, ...],
+        *,
+        front_on_left: bool,
+        stagger_reason: Optional[str] = None,
+    ) -> str:
+        bw = float(bays[bi].interior_width)
+        parts: list[str] = []
+        if tracks:
+            has_mov = any(t.is_movento for t in tracks)
+            has_tan = any(not t.is_movento for t in tracks)
+            if has_mov and has_tan:
+                mov_s = [t for t in tracks if t.is_movento]
+                set_m = "FLUSH" if mov_s[0].front_setback_mm == 0.0 else "3 mm back"
+                parts.append(f"Movento {set_m} + Tandem 563H 3 mm back")
+            elif has_mov:
+                set_m = "FLUSH" if tracks[0].front_setback_mm == 0.0 else "3 mm back"
+                parts.append(f"{tracks[0].slide_name} ({set_m})")
+            else:
+                parts.append(f"{tracks[0].slide_name} (3 mm back)")
+            if stagger_reason:
+                parts.append(stagger_reason)
+        if pg is not None:
+            trim_w = bw - 2.0
+            parts.append(f"\u00d85 x 10 mm shelf pins (trim shelf to {trim_w:g} mm)")
+        if fixed:
+            parts.append("Domino-fixed shelf (NO shelf pins)")
+        if not front_on_left:
+            parts.append("FRONT is on RIGHT")
+        return f"Bay {bi} ({bw:g} W) — " + " | ".join(parts)
+
+    # Walk all walls left-to-right: W1 (left outer), W2..W(n) (dividers), W(n+1) (right outer)
+    n_bays = len(bays)
+    wall_cards: list[StepDiagram] = []
+    wall_labels: list[str] = []
+
+    # W1: Left Outer Side (inside face -> Bay 0, front_on_left=True)
+    wall_labels.append(f"W1: Left Side ({side_pid})" if side_pid else "W1: Left Side")
+    if bay_slides[0] or bay_pins_base[0] is not None or bay_fixed[0]:
+        wall_cards.append(build_wall_drilling_card(
+            title=f"{cabinet_name} — W1: Left Outer Side (inside face){side_tag}",
+            subtitle=_face_subtitle(
+                0, bay_slides[0], bay_pins_base[0], bay_fixed[0], front_on_left=True,
+            ),
+            interior_depth_mm=int_d,
+            interior_height_mm=int_h,
+            front_on_left=True,
+            slides=bay_slides[0],
+            shelf_pins=_with_outer_flag(bay_pins_base[0], True),
+            fixed_shelves=bay_fixed[0],
+        ))
+
+    # Interior dividers W2 .. W(n_bays)
+    for di in range(n_bays - 1):
+        w_num = di + 2
+        wall_labels.append(
+            f"W{w_num}: Div {di + 1} ({div_pid})" if div_pid else f"W{w_num}: Div {di + 1}"
+        )
+        left_bi = di
+        right_bi = di + 1
+        l_tracks = bay_slides[left_bi]
+        r_tracks = bay_slides[right_bi]
+        l_pins = bay_pins_base[left_bi]
+        r_pins = bay_pins_base[right_bi]
+        l_fixed = bay_fixed[left_bi]
+        r_fixed = bay_fixed[right_bi]
+
+        # Determine opposing-face stagger on shared thin divider (<= 22 mm)
+        l_badge: Optional[str] = None
+        r_badge: Optional[str] = None
+        l_reason: Optional[str] = None
+        r_reason: Optional[str] = None
+        if side_t <= 22.0:
+            if l_tracks and r_tracks:
+                # Stagger the narrower bay's face (or right face if equal)
+                lw = float(bays[left_bi].interior_width)
+                rw = float(bays[right_bi].interior_width)
+                if lw < rw - 0.5:
+                    l_tracks = _stagger_tracks(l_tracks)
+                    l_badge = f"STAGGER vs W{w_num}-R"
+                    l_reason = f"staggered off W{w_num}-R screws"
+                else:
+                    r_tracks = _stagger_tracks(r_tracks)
+                    r_badge = f"STAGGER vs W{w_num}-L"
+                    r_reason = f"staggered off W{w_num}-L screws"
+            elif l_tracks and r_pins is not None:
+                l_tracks = _stagger_tracks(l_tracks)
+                l_badge = "STAGGER vs Y=37 PINS"
+                l_reason = f"staggered off W{w_num}-R Y=37 shelf pins"
+            elif r_tracks and l_pins is not None:
+                r_tracks = _stagger_tracks(r_tracks)
+                r_badge = "STAGGER vs Y=37 PINS"
+                r_reason = f"staggered off W{w_num}-L Y=37 shelf pins"
+
+        # Left face of divider faces Bay `left_bi` -> -X normal -> front_on_left=False
+        if l_tracks or l_pins is not None or l_fixed:
+            wall_cards.append(build_wall_drilling_card(
+                title=f"{cabinet_name} — W{w_num}-L: Divider {di + 1} (left face){div_tag}",
+                subtitle=_face_subtitle(
+                    left_bi, l_tracks, l_pins, l_fixed,
+                    front_on_left=False, stagger_reason=l_reason,
+                ),
+                interior_depth_mm=int_d,
+                interior_height_mm=int_h,
+                front_on_left=False,
+                slides=l_tracks,
+                shelf_pins=_with_outer_flag(l_pins, False),
+                fixed_shelves=l_fixed,
+                badge_note=l_badge,
+            ))
+
+        # Right face of divider faces Bay `right_bi` -> +X normal -> front_on_left=True
+        if r_tracks or r_pins is not None or r_fixed:
+            wall_cards.append(build_wall_drilling_card(
+                title=f"{cabinet_name} — W{w_num}-R: Divider {di + 1} (right face){div_tag}",
+                subtitle=_face_subtitle(
+                    right_bi, r_tracks, r_pins, r_fixed,
+                    front_on_left=True, stagger_reason=r_reason,
+                ),
+                interior_depth_mm=int_d,
+                interior_height_mm=int_h,
+                front_on_left=True,
+                slides=r_tracks,
+                shelf_pins=_with_outer_flag(r_pins, False),
+                fixed_shelves=r_fixed,
+                badge_note=r_badge,
+            ))
+
+    # Last wall: Right Outer Side (inside face -> Bay n_bays-1, front_on_left=False)
+    last_w = n_bays + 1
+    wall_labels.append(
+        f"W{last_w}: Right Side ({side_pid})" if side_pid else f"W{last_w}: Right Side"
+    )
+    last_bi = n_bays - 1
+    if bay_slides[last_bi] or bay_pins_base[last_bi] is not None or bay_fixed[last_bi]:
+        wall_cards.append(build_wall_drilling_card(
+            title=f"{cabinet_name} — W{last_w}: Right Outer Side (inside face){side_tag}",
+            subtitle=_face_subtitle(
+                last_bi, bay_slides[last_bi], bay_pins_base[last_bi], bay_fixed[last_bi],
+                front_on_left=False,
+            ),
+            interior_depth_mm=int_d,
+            interior_height_mm=int_h,
+            front_on_left=False,
+            slides=bay_slides[last_bi],
+            shelf_pins=_with_outer_flag(bay_pins_base[last_bi], True),
+            fixed_shelves=bay_fixed[last_bi],
+        ))
+
+    if not wall_cards:
+        return None
+
+    # 3D isometric Wall Key using _render_carcass_frame (single-compile IR)
+    walls_3d = sorted(
+        [p for p in ac.panels if p.role == "carcass" and p.canonical in ("side", "column_divider")],
+        key=lambda p: p.bbox.x0,
+    )
+    ghosts_3d = [p for p in ac.panels if p.role in ("carcass", "back") and p not in walls_3d]
+    active_specs = [(p, (0.0, 0.0, 0.0), "active") for p in walls_3d]
+    callout_panels = [
+        (p, (0.0, 0.0, 0.0), wall_labels[i] if i < len(wall_labels) else p.canonical)
+        for i, p in enumerate(walls_3d)
+    ]
+    overview = _render_carcass_frame(
+        step_index=0,
+        title=f"{cabinet_name} Wall Key",
+        caption=" | ".join(bay_descs),
+        kind="overview",
+        cab_w=float(cfg.width),
+        cab_h=float(cfg.height),
+        cab_d=float(cfg.depth),
+        side_t=side_t,
+        bot_t=bot_t,
+        top_t=top_t,
+        back_eng=float(getattr(cfg, "back_thickness", 6.0)),
+        orientation="upright",
+        ghost_panels=ghosts_3d,
+        active_specs=active_specs,
+        guides=(),
+        arrows=(),
+        callout_panels=callout_panels,
+        id_map=None,
+        show_front=True,
+    )
+
+    return InteriorDrillingPlan(
+        cabinet_name=cabinet_name,
+        copies=copies,
+        interior_depth_mm=int_d,
+        interior_height_mm=int_h,
+        side_thickness_mm=side_t,
+        drawer_box_thickness_mm=box_t,
+        summary_line=" | ".join(bay_descs),
+        overview_diagram=overview,
+        wall_cards=tuple(wall_cards),
+    )
+

@@ -174,7 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("project_name")
     sp.add_argument("--format")
     sp.add_argument("--paper", choices=["letter", "a4"])
-    sp.add_argument("--section", choices=["all", "carcass", "drawers"])
+    sp.add_argument("--section", choices=["all", "carcass", "drawers", "interior"])
     sp.set_defaults(func=lambda ns: _run_tool("generate_assembly_instructions", {
         "project_name": ns.project_name, "format": ns.format,
         "paper": ns.paper, "section": ns.section}))
