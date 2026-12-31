@@ -3411,9 +3411,9 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "section": {
                         "type": "string",
-                        "enum": ["all", "carcass", "drawers"],
+                        "enum": ["all", "carcass", "drawers", "interior"],
                         "default": "all",
-                        "description": "Which section to render: 'all' (combined), 'carcass' only, or 'drawers' (project batch drawer boxes) only.",
+                        "description": "Which section to render: 'all' (combined), 'carcass' only, 'drawers' (project batch drawer boxes) only, or 'interior' (1-up wall drilling cards for slides & shelf pins).",
                     },
                     "dry_run": {
                         "type": "boolean",
@@ -6955,9 +6955,9 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     if paper not in ("letter", "a4"):
         raise ValueError(f"paper must be 'letter' or 'a4', got {paper!r}.")
     section = str(args.get("section") or "all").lower()
-    if section not in ("all", "carcass", "drawers"):
+    if section not in ("all", "carcass", "drawers", "interior"):
         raise ValueError(
-            f"section must be 'all', 'carcass', or 'drawers', got {section!r}.")
+            f"section must be 'all', 'carcass', 'drawers', or 'interior', got {section!r}.")
     acknowledge = _parse_acknowledge(args.get("acknowledge"))
     dry_run = bool(args.get("dry_run", False))
 
@@ -7032,9 +7032,21 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
                 cfg, cabinet_name=cname, copies=1, id_map=id_map,
                 assembled=assembled)
         except ValueError as exc:
-            if section == "drawers":
-                boxes = build_drawer_box_plans(cfg, id_map, assembled=assembled)
-                if not boxes:
+            if section in ("drawers", "interior"):
+                from .assembly_diagrams import build_interior_drilling_plan
+                boxes = (
+                    build_drawer_box_plans(cfg, id_map, assembled=assembled)
+                    if section == "drawers" else []
+                )
+                interior = (
+                    build_interior_drilling_plan(
+                        cfg, cabinet_name=cname, copies=1,
+                        id_map=id_map, assembled=assembled)
+                    if section == "interior" else None
+                )
+                if (section == "drawers" and not boxes) or (
+                    section == "interior" and interior is None
+                ):
                     skipped.append(f"{cname}: {exc}")
                     continue
                 from .joinery import (
@@ -7053,6 +7065,7 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
                     per_joint=0,
                     positions=(),
                     drawer_boxes=boxes,
+                    interior_drilling=interior,
                     drawer_box_prefinished=bool(
                         getattr(cfg, "drawer_box_prefinished", False)),
                     width=float(cfg.width),
@@ -7094,11 +7107,19 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
     if not plans:
         if section == "drawers":
             return _err("No drawer boxes in this project.")
+        if section == "interior":
+            return _err(
+                "No interior drawer slides, shelf pins, or fixed shelves in this project."
+            )
         return _err(
             "No floating-tenon cabinets in this project — "
             + "; ".join(skipped))
     if section == "drawers" and not any(p.drawer_boxes for p in plans):
         return _err("No drawer boxes in this project.")
+    if section == "interior" and not any(p.interior_drilling for p in plans):
+        return _err(
+            "No interior drawer slides, shelf pins, or fixed shelves in this project."
+        )
 
     dry_fit = _run_dry_fit(
         assembled_entries,
@@ -7127,6 +7148,7 @@ async def _tool_generate_assembly_instructions(args: dict) -> list[types.TextCon
         "all": "assembly",
         "carcass": "carcass_assembly",
         "drawers": "drawer_boxes",
+        "interior": "interior_drilling",
     }[section]
     files: dict[str, str] = {}
     notes: list[str] = []

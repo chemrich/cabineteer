@@ -232,6 +232,8 @@ class AssemblyPlan:
     box_steps: list = field(default_factory=list)
     #: 3D axonometric step diagrams (Agrawala et al. 2003), from assembly_diagrams.py.
     step_diagrams: tuple = ()
+    #: Interior slide & shelf-pin wall drilling cards (from assembly_diagrams.py).
+    interior_drilling: Optional[Any] = None
     back_capture: str = "pocket"
     back_capture_engagement: float = 0.0
     back_style: str = "full_height"
@@ -889,6 +891,10 @@ def build_assembly_plan(
     plan.drawer_boxes = build_drawer_box_plans(
         cab_cfg, id_map, assembled=assembled)
     plan.box_steps = _build_box_steps(plan.drawer_boxes, cab_cfg)
+    from .assembly_diagrams import build_interior_drilling_plan
+    plan.interior_drilling = build_interior_drilling_plan(
+        cab_cfg, cabinet_name=cabinet_name, copies=copies,
+        id_map=id_map, assembled=assembled)
     return plan
 
 
@@ -2062,9 +2068,9 @@ def _registration_scenes(plan: AssemblyPlan) -> Optional[dict]:
 
 def _validate_section(section: str) -> str:
     sec = str(section or "all").lower()
-    if sec not in ("all", "carcass", "drawers"):
+    if sec not in ("all", "carcass", "drawers", "interior"):
         raise ValueError(
-            f"section must be 'all', 'carcass', or 'drawers', got {section!r}."
+            f"section must be 'all', 'carcass', 'drawers', or 'interior', got {section!r}."
         )
     return sec
 
@@ -3462,8 +3468,9 @@ def generate_assembly_html(
 ) -> str:
     """Visual-first, project-deduplicated bench assembly HTML.
 
-    ``section``: ``"all"`` (Carcass + Drawer Boxes), ``"carcass"``, or
-    ``"drawers"`` (project batch drawer boxes only).
+    ``section``: ``"all"`` (Carcass + Drawer Boxes), ``"carcass"``,
+    ``"drawers"`` (project batch drawer boxes only), or ``"interior"``
+    (1-up full-width interior slide & shelf-pin wall drilling cards).
     """
     from datetime import date
     from xml.sax.saxutils import escape
@@ -3472,6 +3479,11 @@ def generate_assembly_html(
     grouped_boxes, all_boxes, batch_box_steps = _project_drawer_boxes(plans)
     if sec == "drawers" and not all_boxes:
         raise ValueError("No drawer boxes in this project.")
+    interior_plans = [p for p in plans if p.interior_drilling is not None]
+    if sec == "interior" and not interior_plans:
+        raise ValueError(
+            "No interior drawer slides, shelf pins, or fixed shelves in this project."
+        )
 
     mirrors = _find_mirror_sources(plans)
 
@@ -3543,12 +3555,17 @@ def generate_assembly_html(
         "all": "Carcass & Drawer Assembly",
         "carcass": "Carcass Assembly",
         "drawers": "Drawer Box Assembly",
+        "interior": "Interior Slide & Shelf-Pin Drilling",
     }[sec]
 
     subtitle_html = (
         f"<p class='sub'>Generated {date.today().isoformat()} · drawer-box "
         "project batch · dimensions in <b>mm (in)</b>.</p>"
         if sec == "drawers" else
+        f"<p class='sub'>Generated {date.today().isoformat()} · 1-up wall "
+        "drilling cards · <b>Z = runner bottom</b> above inside floor (Z = 0) · "
+        "dimensions in <b>mm (in)</b>.</p>"
+        if sec == "interior" else
         f"<p class='sub'>Generated {date.today().isoformat()} · floating-tenon "
         "(Festool Domino) construction · dimensions in <b>mm (in)</b> · DF 500 "
         "settings in <b>mm</b> · all mortise centres measured from the "
@@ -4023,6 +4040,44 @@ def generate_assembly_html(
                 out.append(f"<li><b>{escape(title)}:</b> {escape(why)}</li>")
             out.append("</ul></div>")
 
+    # ── PART III — INTERIOR SLIDE & SHELF-PIN DRILLING ────────────────────
+    if sec == "interior" and interior_plans:
+        out.append(
+            "<div class='override-banner' style='background:#fef2f2;"
+            "border:1.5px solid #b91c1c;color:#7f1d1d'>"
+            "<b>BENCH SAFETY:</b> Slide Z = <b>bottom edge of runner</b> above "
+            "inside floor (Z = 0). Movento 769 on &le;13 mm sub-fronts mounts "
+            "<b>0 mm FLUSH</b>; Tandem 563H mounts <b>3 mm back</b>. Use the "
+            "physical runner on a Z spacer + front setback gauge as drill "
+            "template (4–5 screws/rail; Blum 606N #6 × 5/8\" or 11.5 mm Euro; "
+            "pilot &le; 12 mm deep). Shelf pins: <b>&Oslash;5 × 10 mm deep</b> "
+            "with depth stop.</div>"
+        )
+        for p_idx, plan in enumerate(interior_plans):
+            ip = plan.interior_drilling
+            if p_idx > 0:
+                out.append("<div class='page-break'></div>")
+            qty_badge = (
+                f"<span class='badge'>×{plan.copies}</span>"
+                if plan.copies > 1 else ""
+            )
+            out.append(
+                f"<h2>{escape(plan.cabinet_name)}{qty_badge} — "
+                f"Interior Drilling Cards</h2>"
+            )
+            out.append(f"<p class='sub'>{escape(ip.summary_line)}</p>")
+            ov_svg = _render_diagram_svg(ip.overview_diagram, max_width_px=420.0)
+            if ov_svg:
+                out.append("<div class='diag-card' style='margin:8px 0 12px'>")
+                out.append(ov_svg)
+                out.append("</div>")
+            for card in ip.wall_cards:
+                c_svg = _render_diagram_svg(card, max_width_px=760.0)
+                if c_svg:
+                    out.append("<div class='diag-card' style='margin:10px 0'>")
+                    out.append(c_svg)
+                    out.append("</div>")
+
     out.append("</body></html>")
     return "\n".join(out)
 
@@ -4045,7 +4100,7 @@ def generate_assembly_pdf(
     dry_fit_overrides: Optional[list[str]] = None,
 ) -> bytes:
     """Visual-first, project-deduplicated portrait PDF — US Letter default,
-    ``paper="a4"`` for A4, ``section`` in ``("all", "carcass", "drawers")``."""
+    ``paper="a4"`` for A4, ``section`` in ``("all", "carcass", "drawers", "interior")``."""
     from .cutlist import _REPORTLAB_AVAILABLE
     if not _REPORTLAB_AVAILABLE:
         raise ImportError(
@@ -4056,6 +4111,11 @@ def generate_assembly_pdf(
     grouped_boxes, all_boxes, batch_box_steps = _project_drawer_boxes(plans)
     if sec == "drawers" and not all_boxes:
         raise ValueError("No drawer boxes in this project.")
+    interior_plans = [p for p in plans if p.interior_drilling is not None]
+    if sec == "interior" and not interior_plans:
+        raise ValueError(
+            "No interior drawer slides, shelf pins, or fixed shelves in this project."
+        )
 
     import io
     from datetime import date
@@ -4597,6 +4657,7 @@ def generate_assembly_pdf(
         "all": "Carcass & Drawer Assembly",
         "carcass": "Carcass Assembly",
         "drawers": "Drawer Box Assembly",
+        "interior": "Interior Slide & Shelf-Pin Drilling",
     }[sec]
 
     buf = io.BytesIO()
@@ -4612,6 +4673,9 @@ def generate_assembly_pdf(
         f"Generated {date.today().isoformat()} · drawer-box project batch · "
         "dims in mm (in)."
         if sec == "drawers" else
+        f"Generated {date.today().isoformat()} · 1-up full-width wall drilling "
+        "cards · Z = runner bottom above inside floor (Z = 0) · dims in mm (in)."
+        if sec == "interior" else
         f"Generated {date.today().isoformat()} · floating-tenon (Festool "
         "Domino) · dims in mm (in) · DF 500 settings in mm · all mortises "
         "measured from the FRONT edge."
@@ -5288,6 +5352,56 @@ def generate_assembly_pdf(
                 _callout_box(wf, border_hex="#5c6b7a", bg_hex="#fafbfc",
                              header="DRAWER BOX REFERENCE & WHY", width=CW),
             ]))
+
+    # ── PART III — INTERIOR SLIDE & SHELF-PIN DRILLING ────────────────────
+    if sec == "interior" and interior_plans:
+        safety_sty = _ParagraphStyle(
+            "isafety", parent=styles["Normal"], fontSize=9.5, leading=12.5,
+            textColor=_HexColor("#7f1d1d"))
+        safety_txt = (
+            "<b>BENCH SAFETY:</b> Slide Z = <b>bottom edge of runner</b> above "
+            "inside floor (Z = 0). Movento 769 on &lt;= 13 mm sub-fronts mounts "
+            "<b>0 mm FLUSH</b>; Tandem 563H mounts <b>3 mm back</b>. Use the "
+            "physical runner on a Z spacer + front setback gauge as template "
+            "(4-5 screws/rail; Blum 606N #6 x 5/8\" or 11.5 mm Euro; pilot "
+            "&lt;= 12 mm deep). Shelf pins: <b>\u00d85 x 10 mm deep</b> with "
+            "depth stop."
+        )
+        card_w = min(520.0, CW)
+        card_h = card_w * (326.0 / 520.0)
+        for p_idx, plan in enumerate(interior_plans):
+            ip = plan.interior_drilling
+            if p_idx > 0:
+                story.append(_PageBreak())
+            qty_txt = f"  (x{plan.copies})" if plan.copies > 1 else ""
+            story.append(_Paragraph(
+                f"{pe(plan.cabinet_name)}{pe(qty_txt)} — Interior Drilling Cards",
+                h1))
+            story.append(_Paragraph(pe(ip.summary_line), norm))
+            story.append(_Spacer(1, 1.5 * _rl_mm))
+            story.append(_callout_box(
+                [_Paragraph(safety_txt, safety_sty)],
+                border_hex="#b91c1c", bg_hex="#fef2f2", width=CW))
+            story.append(_Spacer(1, 2.0 * _rl_mm))
+            ov_fl = _make_diagram_flowable(ip.overview_diagram, min(255.0, CW * 0.5), 175.0)
+            if ov_fl is not None:
+                story.append(ov_fl)
+                story.append(_Spacer(1, 2.0 * _rl_mm))
+            cards = list(ip.wall_cards)
+            if cards:
+                c0 = _make_diagram_flowable(cards[0], card_w, card_h)
+                if c0 is not None:
+                    story.append(c0)
+                for ci in range(1, len(cards), 2):
+                    story.append(_PageBreak())
+                    fl_a = _make_diagram_flowable(cards[ci], card_w, card_h)
+                    if fl_a is not None:
+                        story.append(fl_a)
+                    if ci + 1 < len(cards):
+                        story.append(_Spacer(1, 5.0 * _rl_mm))
+                        fl_b = _make_diagram_flowable(cards[ci + 1], card_w, card_h)
+                        if fl_b is not None:
+                            story.append(fl_b)
 
     doc.build(story)
     return buf.getvalue()
